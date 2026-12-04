@@ -191,7 +191,8 @@ def test_write_bundle(fake_file, fake_profile):
     assert processor.bundle_file.exists()
 
 
-def test_upload_to_arango(fake_file, fake_profile):
+@pytest.mark.parametrize("use_callback", [False, True])
+def test_upload_to_arango(fake_file, fake_profile, use_callback):
     processor = StixifyProcessor(fake_file, fake_profile, uuid.uuid4(), report_id="abc")
     processor.bundle_file = Path(processor.tmpdir / "bundle_abc.json")
     processor.bundle_file.write_text("{}")
@@ -203,8 +204,13 @@ def test_upload_to_arango(fake_file, fake_profile):
         ) as mock_link,
     ):
         mock_instance = mock_s2a.return_value
-        processor.upload_to_arango()
-        mock_instance.run.assert_called()
+        if use_callback:
+            before_upload = MagicMock()
+            processor.upload_to_arango(before_upload=before_upload)
+            mock_instance.run.assert_called_once_with(before_upload=before_upload)
+        else:
+            processor.upload_to_arango()
+            mock_instance.run.assert_called_once_with()
         mock_link.assert_called_once_with(
             mock_instance.arango.db,
             settings.ARANGODB_DATABASE_VIEW,

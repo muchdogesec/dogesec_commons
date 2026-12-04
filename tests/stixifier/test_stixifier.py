@@ -1,4 +1,6 @@
+from django.conf import settings
 import io
+import logging
 import uuid
 import pytest
 import json
@@ -83,7 +85,8 @@ def test_setup(fake_file, fake_profile):
     }, "setup should update extra_data"
 
 
-def test_txt2stix(fake_file, fake_profile, settings):
+@pytest.mark.parametrize("strict", [False, True])
+def test_txt2stix(fake_file, fake_profile, settings, strict):
     fake_profile.extractions = ["test-extractor"]
     fake_profile.ai_settings_extractions = ["some-ai-model"]
     fake_profile.ai_content_check_provider = None
@@ -134,7 +137,7 @@ def test_txt2stix(fake_file, fake_profile, settings):
         mock_bundler_cls.return_value = mock_bundler
         mock_run.return_value.content_check = MagicMock()
 
-        result = processor.txt2stix()
+        result = processor.txt2stix(strict=strict)
 
         assert result == mock_bundler
 
@@ -172,6 +175,7 @@ def test_txt2stix(fake_file, fake_profile, settings):
             ignore_extraction_boundary=True,
             ai_extract_if_no_incidence=False,
             txt2stix_data=None,
+            strict=strict,
         )
 
         assert processor.txt2stix_data == mock_run.return_value
@@ -195,13 +199,17 @@ def test_upload_to_arango(fake_file, fake_profile):
     with (
         patch("dogesec_commons.stixifier.stixifier.Stix2Arango") as mock_s2a,
         patch(
-            "dogesec_commons.stixifier.stixifier.db_view_creator.link_one_collection"
+            "dogesec_commons.stixifier.stixifier.db_view_creator.link_collections"
         ) as mock_link,
     ):
         mock_instance = mock_s2a.return_value
         processor.upload_to_arango()
         mock_instance.run.assert_called()
-        assert mock_link.call_count == 2
+        mock_link.assert_called_once_with(
+            mock_instance.arango.db,
+            settings.ARANGODB_DATABASE_VIEW,
+            ("stixify_edge_collection", "stixify_vertex_collection"),
+        )
         mock_s2a.assert_called_once_with(
             file=str(processor.bundle_file),
             database="test_dogesec_commons",
@@ -217,9 +225,10 @@ def test_upload_to_arango(fake_file, fake_profile):
         )
 
 
-def test_process(fake_file, fake_profile):
+def test_process(fake_file, fake_profile, caplog):
     processor = StixifyProcessor(fake_file, fake_profile, uuid.uuid4(), report_id="abc")
     with (
+        caplog.at_level(logging.INFO),
         patch.object(StixifyProcessor, "file2txt") as mock_f2t,
         patch.object(StixifyProcessor, "txt2stix") as mock_t2s,
         patch.object(StixifyProcessor, "write_bundle"),
@@ -229,6 +238,28 @@ def test_process(fake_file, fake_profile):
         mock_f2t.assert_called_once()
         mock_t2s.assert_called_once()
         mock_upload_to_arango.assert_called_once()
+
+    events = [record.args for record in caplog.records if record.msg.startswith("stixifier_stage")]
+    assert [event[:2] for event in events] == [
+        ("conversion", "completed"),
+        ("extraction", "completed"),
+        ("bundle_write", "completed"),
+        ("graph_upload", "completed"),
+    ]
+    assert all(event[2] >= 0 and event[3:] == (processor.job_id, "abc") for event in events)
+
+
+def test_process_records_failed_stage(fake_file, fake_profile, caplog):
+    processor = StixifyProcessor(fake_file, fake_profile, uuid.uuid4(), report_id="abc")
+    with (
+        caplog.at_level(logging.INFO),
+        patch.object(StixifyProcessor, "file2txt", side_effect=ValueError("invalid HTML")),
+        patch.object(StixifyProcessor, "txt2stix") as extract,
+        pytest.raises(ValueError, match="invalid HTML"),
+    ):
+        processor.process()
+    extract.assert_not_called()
+    assert "stage=conversion outcome=failed" in caplog.text
 
 
 def test_write_bundle(fake_file, fake_profile):

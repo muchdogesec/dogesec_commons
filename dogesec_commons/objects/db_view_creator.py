@@ -98,13 +98,25 @@ def get_link_properties(collection_name: str):
 
 
 def link_one_collection(db: StandardDatabase, view_name, collection_name):
-    logging.info(f"linking collection {collection_name} to {view_name}")
+    link_collections(db, view_name, (collection_name,))
+
+
+def link_collections(db: StandardDatabase, view_name, collection_names):
+    """Ensure collection links with at most one partial view update."""
     view = db.view(view_name)
-    link = dict(includeAllFields=True, storeValues='id')
-    if link and collection_name:
-        view["links"][collection_name] = link
-    v = db.update_arangosearch_view(view_name, view)
-    logging.info(f"linked collection {collection_name} to {view_name}")
+    existing_links = view["links"]
+    required = {"includeAllFields": True, "storeValues": "id"}
+    updates = {}
+    for collection_name in collection_names:
+        if not collection_name:
+            continue
+        current = existing_links.get(collection_name, {})
+        if any(current.get(key) != value for key, value in required.items()):
+            updates[collection_name] = {**current, **required}
+
+    if updates:
+        db.update_arangosearch_view(view_name, {"links": updates})
+        logging.info("Linked %s to %s", ", ".join(updates), view_name)
 
 
 def update_view(db: StandardDatabase, filter_fields, view_name) -> bool:

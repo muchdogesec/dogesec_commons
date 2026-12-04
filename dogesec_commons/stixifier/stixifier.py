@@ -2,7 +2,9 @@ import io
 import json
 import logging
 import os
+from contextlib import contextmanager
 from pathlib import Path
+from time import perf_counter
 import shutil
 import uuid
 from attr import dataclass
@@ -106,7 +108,7 @@ class StixifyProcessor:
         self.md_file = self.tmpdir / f"post_md_{self.report_id or 'file'}.md"
         self.md_file.write_text(self.output_md)
 
-    def txt2stix(self, txt2stix_data=None) -> txt2stixBundler:
+    def txt2stix(self, txt2stix_data=None, *, strict=False) -> txt2stixBundler:
         extractors = all_extractors(self.profile.extractions)
         extractors_map = {}
         for extractor in extractors.values():
@@ -153,19 +155,38 @@ class StixifyProcessor:
             ignore_extraction_boundary=self.profile.ignore_extraction_boundary,
             ai_extract_if_no_incidence=self.profile.ai_extract_if_no_incidence,
             txt2stix_data=txt2stix_data,
+            strict=strict,
         )
         self.incident = self.txt2stix_data.content_check
         self.summary = self.incident and self.incident.summary
         return self.bundler
 
+    @contextmanager
+    def timed_stage(self, stage):
+        start = perf_counter()
+        outcome = "failed"
+        try:
+            yield
+            outcome = "completed"
+        finally:
+            logging.info(
+                "stixifier_stage stage=%s outcome=%s duration_ms=%.2f job_id=%s report_id=%s",
+                stage,
+                outcome,
+                (perf_counter() - start) * 1000,
+                self.job_id,
+                self.report_id,
+            )
+
     def process(self) -> str:
-        logging.info(f"running file2txt on {self.task_name}")
-        self.file2txt()
-        logging.info(f"running txt2stix on {self.task_name}")
-        bundler: txt2stixBundler = self.txt2stix()
-        self.write_bundle(bundler)
-        logging.info(f"uploading {self.task_name} to arangodb via stix2arango")
-        self.upload_to_arango()
+        with self.timed_stage("conversion"):
+            self.file2txt()
+        with self.timed_stage("extraction"):
+            bundler = self.txt2stix()
+        with self.timed_stage("bundle_write"):
+            self.write_bundle(bundler)
+        with self.timed_stage("graph_upload"):
+            self.upload_to_arango()
         return bundler.report["id"]
 
     def write_bundle(self, bundler: txt2stixBundler):
@@ -189,15 +210,13 @@ class StixifyProcessor:
             password=settings.ARANGODB_PASSWORD,
         )
         s2a.arangodb_extra_data.update(self.extra_data)
-        db_view_creator.link_one_collection(
+        db_view_creator.link_collections(
             s2a.arango.db,
             settings.ARANGODB_DATABASE_VIEW,
-            f"{self.collection_name}_edge_collection",
-        )
-        db_view_creator.link_one_collection(
-            s2a.arango.db,
-            settings.ARANGODB_DATABASE_VIEW,
-            f"{self.collection_name}_vertex_collection",
+            (
+                f"{self.collection_name}_edge_collection",
+                f"{self.collection_name}_vertex_collection",
+            ),
         )
         s2a.run()
 

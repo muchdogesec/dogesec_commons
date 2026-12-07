@@ -101,10 +101,10 @@ def link_one_collection(db: StandardDatabase, view_name, collection_name):
     link_collections(db, view_name, (collection_name,))
 
 
-def link_collections(db: StandardDatabase, view_name, collection_names):
+def link_collections(db: StandardDatabase, view_name, collection_names, *, existing_links=None):
     """Ensure collection links with at most one partial view update."""
-    view = db.view(view_name)
-    existing_links = view["links"]
+    if existing_links is None:
+        existing_links = db.view(view_name)["links"]
     required = {"includeAllFields": True, "storeValues": "id"}
     updates = {}
     for collection_name in collection_names:
@@ -151,19 +151,8 @@ def update_view(db: StandardDatabase, filter_fields, view_name) -> bool:
     return new_view
 
 def link_all_collections(db: StandardDatabase, view: dict):
-    links = view.get("links", {})
-    view_name = view["name"]
-    for collection in db.collections():
-        collection_name = collection["name"]
-        if collection["system"]:
-            continue
-        links[collection_name] = dict(includeAllFields=True, storeValues='id')
-        if not links[collection_name]:
-            del links[collection]
-            continue
-        logging.info(f"linking collection {collection_name} to {view_name}")
-    db.update_arangosearch_view(view_name, view)
-    logging.info(f"linked {len(links)} collections to view")
+    names = (collection["name"] for collection in db.collections() if not collection["system"])
+    link_collections(db, view["name"], names, existing_links=view.get("links", {}))
 
 
 def startup_func():

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dogesec_commons"
-version = "1.5.4"
+version = "1.5.5"
 authors = [
   { name = "dogesec" }
 ]
@@ -41,7 +41,7 @@ Issues = "https://github.com/muchdogesec/dogesec_commons/issues"
 stixifier = [
     "txt2stix>=1.8.1",
     "file2txt>=1.1.0",
-    "stix2arango>=2.0.1",
+    "stix2arango>=2.0.3",
 ]
 
 tests = [

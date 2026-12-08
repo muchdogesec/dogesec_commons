@@ -195,7 +195,7 @@ class StixifyProcessor:
         self.bundle_file = self.tmpdir / f"bundle_{self.report_id}.json"
         self.bundle_file.write_text(self.bundle)
 
-    def upload_to_arango(self, *, before_upload=None):
+    def upload_to_arango(self, *, before_upload=None, require_resolved_embedded_references=False):
         s2a = Stix2Arango(
             file=str(self.bundle_file),
             database=settings.ARANGODB_DATABASE,
@@ -208,6 +208,7 @@ class StixifyProcessor:
             host_url=settings.ARANGODB_HOST_URL,
             username=settings.ARANGODB_USERNAME,
             password=settings.ARANGODB_PASSWORD,
+            require_resolved_embedded_references=require_resolved_embedded_references,
         )
         s2a.arangodb_extra_data.update(self.extra_data)
         db_view_creator.link_collections(

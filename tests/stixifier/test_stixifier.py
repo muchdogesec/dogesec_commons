@@ -192,7 +192,8 @@ def test_write_bundle(fake_file, fake_profile):
 
 
 @pytest.mark.parametrize("use_callback", [False, True])
-def test_upload_to_arango(fake_file, fake_profile, use_callback):
+@pytest.mark.parametrize("require_resolved", [False, True])
+def test_upload_to_arango(fake_file, fake_profile, use_callback, require_resolved):
     processor = StixifyProcessor(fake_file, fake_profile, uuid.uuid4(), report_id="abc")
     processor.bundle_file = Path(processor.tmpdir / "bundle_abc.json")
     processor.bundle_file.write_text("{}")
@@ -206,10 +207,15 @@ def test_upload_to_arango(fake_file, fake_profile, use_callback):
         mock_instance = mock_s2a.return_value
         if use_callback:
             before_upload = MagicMock()
-            processor.upload_to_arango(before_upload=before_upload)
+            processor.upload_to_arango(
+                before_upload=before_upload, require_resolved_embedded_references=require_resolved,
+            )
             mock_instance.run.assert_called_once_with(before_upload=before_upload)
         else:
-            processor.upload_to_arango()
+            if require_resolved:
+                processor.upload_to_arango(require_resolved_embedded_references=True)
+            else:
+                processor.upload_to_arango()
             mock_instance.run.assert_called_once_with()
         mock_link.assert_called_once_with(
             mock_instance.arango.db,
@@ -228,6 +234,7 @@ def test_upload_to_arango(fake_file, fake_profile, use_callback):
             host_url=mock_s2a.call_args[1]["host_url"],
             username=mock_s2a.call_args[1]["username"],
             password=mock_s2a.call_args[1]["password"],
+            require_resolved_embedded_references=require_resolved,
         )
 
 

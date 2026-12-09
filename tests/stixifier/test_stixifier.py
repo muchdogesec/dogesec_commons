@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from unittest.mock import patch, MagicMock
+from PIL import Image
 from dogesec_commons.stixifier.models import Profile, RelationshipMode
 
 from txt2stix import txt2stixBundler
@@ -63,12 +64,20 @@ def test_file2txt(fake_file, fake_profile):
     ) as mock_get_parser:
         mock_converter = MagicMock()
         mock_converter.convert.return_value = "converted text"
-        mock_converter.images = {}
+        mock_converter.images = {
+            "cmyk.png": Image.new("CMYK", (2, 2)),
+            "rgba.png": Image.new("RGBA", (2, 2)),
+        }
         mock_get_parser.return_value.return_value = mock_converter
 
         processor.file2txt()
         assert processor.output_md == "converted text"
         assert processor.md_file.exists()
+        assert [image.name for image in processor.md_images] == ["cmyk.png", "rgba.png"]
+        for image, mode in zip(processor.md_images, ("RGB", "RGBA")):
+            with Image.open(image) as saved:
+                assert saved.format == "PNG"
+                assert saved.mode == mode
 
 
 def test_setup(fake_file, fake_profile):

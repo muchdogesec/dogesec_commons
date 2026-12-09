@@ -101,6 +101,8 @@ class StixifyProcessor:
         for name, img in converter.images.items():
             img_file = io.BytesIO()
             img_file.name = name
+            if img.mode == "CMYK":
+                img = img.convert("RGB")
             img.save(img_file, format="png")
             self.md_images.append(img_file)
 

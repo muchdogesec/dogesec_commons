@@ -5,6 +5,7 @@ import uuid
 import pytest
 import json
 from pathlib import Path
+from PIL import Image
 from tempfile import NamedTemporaryFile
 from unittest.mock import patch, MagicMock
 from dogesec_commons.stixifier.models import Profile, RelationshipMode
@@ -55,7 +56,12 @@ def test_init(fake_file, fake_profile):
     assert processor.profile == fake_profile
 
 
-def test_file2txt(fake_file, fake_profile):
+@pytest.mark.parametrize(
+    "mode, color, expected_mode",
+    [(None, None, None), ("CMYK", (0, 255, 255, 0), "RGB"),
+     ("RGB", (255, 0, 0), "RGB"), ("RGBA", (255, 0, 0, 128), "RGBA")],
+)
+def test_file2txt(fake_file, fake_profile, mode, color, expected_mode):
     processor = StixifyProcessor(fake_file, fake_profile, uuid.uuid4())
 
     with patch(
@@ -63,12 +69,30 @@ def test_file2txt(fake_file, fake_profile):
     ) as mock_get_parser:
         mock_converter = MagicMock()
         mock_converter.convert.return_value = "converted text"
-        mock_converter.images = {}
+        source_image = Image.new(mode, (2, 2), color) if mode else None
+        if mode == "CMYK":
+            source_image.info["icc_profile"] = b"source CMYK profile"
+        mock_converter.images = {"embedded.png": source_image} if source_image else {}
         mock_get_parser.return_value.return_value = mock_converter
 
         processor.file2txt()
         assert processor.output_md == "converted text"
         assert processor.md_file.exists()
+        if source_image is None:
+            assert processor.md_images == []
+            return
+        (image_file,) = processor.md_images
+        assert image_file.name == "embedded.png"
+        with Image.open(image_file) as serialized:
+            assert serialized.format == "PNG"
+            assert serialized.mode == expected_mode
+            assert serialized.getpixel((0, 0)) == (
+                (255, 0, 0) if mode == "CMYK" else color
+            )
+            assert "icc_profile" not in serialized.info
+        assert source_image.mode == mode
+        if mode == "CMYK":
+            assert source_image.info["icc_profile"] == b"source CMYK profile"
 
 
 def test_setup(fake_file, fake_profile):

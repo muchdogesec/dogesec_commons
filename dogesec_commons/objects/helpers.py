@@ -2,11 +2,12 @@ import contextlib
 import logging
 import re
 from arango import ArangoClient
+from arango.exceptions import AQLQueryExecuteError
 from django.conf import settings
 from rest_framework.response import Response
 from drf_spectacular.utils import OpenApiParameter
 from ..utils.pagination import Pagination
-from rest_framework.exceptions import ValidationError, NotFound
+from rest_framework.exceptions import APIException, ValidationError, NotFound
 from stix2arango.services import ArangoDBService
 from . import conf
 from ..utils.helpers import positive_int
@@ -227,6 +228,13 @@ H400RESP_SCHEMA = make_response_schema_with_examples(
 
 
 
+class ArangoQueryTimedOut(APIException):
+    status_code = 503
+    default_detail = "The graph query exceeded its execution budget."
+    default_code = "arango_query_timeout"
+    wait = 5
+
+
 class ArangoDBHelper:
     max_page_size = conf.MAXIMUM_PAGE_SIZE
     page_size = conf.DEFAULT_PAGE_SIZE
@@ -364,17 +372,25 @@ class ArangoDBHelper:
         self.query = request.query_params.dict() if request else dict()
         self.page, self.count = self.get_page_params(self.query)
 
-    def execute_query(self, query, bind_vars={}, paginate=True):
+    def execute_query(self, query, bind_vars=None, paginate=True, *, max_runtime=None):
+        bind_vars = {} if bind_vars is None else bind_vars
         if paginate:
             bind_vars["offset"], bind_vars["count"] = self.get_offset_and_count(
                 self.count, self.page
             )
+        options = {} if max_runtime is None else {"max_runtime": max_runtime}
         try:
             cursor = self.db.aql.execute(
-                query, bind_vars=bind_vars, count=True, full_count=True
+                query, bind_vars=bind_vars, count=True, full_count=True, **options
             )
-        except Exception as e:
-            logging.exception(e)
+        except Exception as error:
+            if (
+                max_runtime is not None
+                and isinstance(error, AQLQueryExecuteError)
+                and error.error_code == 1500
+            ):
+                raise ArangoQueryTimedOut() from None
+            logging.exception(error)
             raise ValidationError("aql: cannot process request")
         if paginate:
             return self.get_paginated_response(

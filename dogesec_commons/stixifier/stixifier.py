@@ -101,6 +101,10 @@ class StixifyProcessor:
         for name, img in converter.images.items():
             img_file = io.BytesIO()
             img_file.name = name
+            if img.mode == "CMYK":
+                img = img.convert("RGB")
+                # A CMYK color profile no longer matches these RGB pixels.
+                img.info.pop("icc_profile", None)
             img.save(img_file, format="png")
             self.md_images.append(img_file)
 

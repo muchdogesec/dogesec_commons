@@ -1285,3 +1285,47 @@ def test_sort_sdos(sdo_data, sort, expected_ids):
         for obj in helper.get_sdos().data["objects"]
         if obj["type"] != "identity"
     ] == expected_ids
+
+
+def test_execute_query_passes_runtime_only_when_requested():
+    from unittest.mock import Mock
+
+    helper = object.__new__(ArangoDBHelper)
+    helper.db = Mock()
+    helper.db.aql.execute.return_value = [1]
+
+    assert helper.execute_query("RETURN 1", paginate=False) == [1]
+    helper.db.aql.execute.assert_called_once_with("RETURN 1", bind_vars={}, count=True, full_count=True)
+
+    helper.db.aql.execute.reset_mock()
+    assert helper.execute_query("RETURN 1", paginate=False, max_runtime=0.5) == [1]
+    helper.db.aql.execute.assert_called_once_with(
+        "RETURN 1", bind_vars={}, count=True, full_count=True, max_runtime=0.5
+    )
+
+
+def test_arango_runtime_budget_returns_retryable_failure():
+    from arango import ArangoClient
+    from django.conf import settings
+    from dogesec_commons.objects.helpers import ArangoQueryTimedOut
+
+    helper = object.__new__(ArangoDBHelper)
+    helper.db = ArangoClient(hosts=settings.ARANGODB_HOST_URL).db(
+        "_system", username=settings.ARANGODB_USERNAME, password=settings.ARANGODB_PASSWORD
+    )
+
+    assert helper.execute_query("RETURN 1", paginate=False, max_runtime=0.25) == [1]
+    helper.count, helper.page, helper.result_key = 2, 2, "objects"
+    response = helper.execute_query(
+        "FOR value IN 1..5 SORT value LIMIT @offset, @count RETURN value",
+        max_runtime=0.25,
+    )
+    assert response.data["objects"] == [3, 4]
+    assert response.data["total_results_count"] == 5
+    with pytest.raises(rest_framework.exceptions.ValidationError):
+        helper.execute_query("NOT AQL", paginate=False, max_runtime=0.25)
+    with pytest.raises(ArangoQueryTimedOut) as captured:
+        helper.execute_query("RETURN SLEEP(2)", paginate=False, max_runtime=0.25)
+
+    assert captured.value.status_code == 503
+    assert captured.value.wait == 5

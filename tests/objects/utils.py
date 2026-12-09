@@ -1,7 +1,7 @@
-import time
 from django.conf import settings
 from django.http import HttpRequest
 import rest_framework.request
+from dogesec_commons.objects import conf
 from dogesec_commons.objects.db_view_creator import startup_func
 from dogesec_commons.objects.helpers import ArangoDBHelper
 from stix2arango.stix2arango import Stix2Arango
@@ -43,14 +43,24 @@ def make_s2a_uploads(
         )
         s2a.run(data=dict(type="bundle", id="", objects=objects))
 
-    startup_func()
-    time.sleep(1)
-    yield s2a
+    def synchronize_view():
+        list(s2a.arango.db.aql.execute(
+            "FOR doc IN @@view SEARCH true OPTIONS { waitForSync: true } LIMIT 1 RETURN 1",
+            bind_vars={"@view": conf.ARANGODB_DATABASE_VIEW},
+            max_runtime=5,
+        ))
 
-    if truncate_collection:
-        for collection, _ in uploads:
-            s2a.arango.db.collection(collection + "_vertex_collection").truncate()
-            s2a.arango.db.collection(collection + "_edge_collection").truncate()
+    try:
+        startup_func()
+        synchronize_view()
+        yield s2a
+    finally:
+        if truncate_collection:
+            for collection, _ in uploads:
+                name = as_arango2stix_collection(collection)
+                s2a.arango.db.collection(name + "_vertex_collection").truncate()
+                s2a.arango.db.collection(name + "_edge_collection").truncate()
+            synchronize_view()
 
 
 @contextlib.contextmanager

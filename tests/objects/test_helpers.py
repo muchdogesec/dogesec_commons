@@ -1329,3 +1329,25 @@ def test_arango_runtime_budget_returns_retryable_failure():
 
     assert captured.value.status_code == 503
     assert captured.value.wait == 5
+
+
+@pytest.mark.parametrize(
+    ("sort", "expected"),
+    [
+        ("modified_descending", "SORT sort_doc.modified DESC, doc._id ASC"),
+        ("created_ascending", "SORT sort_doc.created ASC, doc._id ASC"),
+        ("unsupported", "SORT doc._id ASC"),
+    ],
+)
+def test_object_bundle_sorts_ties_before_paginating(monkeypatch, sort, expected):
+    helper = ArangoDBHelper(
+        conf.ARANGODB_DATABASE_VIEW,
+        request_from_queries(sort=sort),
+    )
+
+    def capture(query, *, bind_vars):
+        assert query.index(expected) < query.index("LIMIT @offset, @count")
+        assert bind_vars["id"] == "report--example"
+
+    monkeypatch.setattr(helper, "execute_query", capture)
+    helper.get_object_bundle("report--example")

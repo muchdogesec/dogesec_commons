@@ -669,8 +669,11 @@ class ArangoDBHelper:
         if visible_to_filter:
             query = query.replace("// visible_to_filter", visible_to_filter)
 
+        sort = self.get_sort_stmt(BUNDLE_SORT_FIELDS, doc_name="sort_doc")
+        # Timestamp ties can span page boundaries. Arango document IDs are
+        # unique even when a bundle contains multiple records for a STIX ID.
         query = query.replace(
-            "// sort_stmt", self.get_sort_stmt(BUNDLE_SORT_FIELDS, doc_name="sort_doc")
+            "// sort_stmt", f"{sort}, doc._id ASC" if sort else "SORT doc._id ASC"
         )
         return self.execute_query(query, bind_vars=bind_vars)
 

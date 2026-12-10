@@ -14,10 +14,6 @@ You can see an example of it in use here:
 
 https://github.com/muchdogesec/obstracts/blob/main/requirements.txt
 
-## Support
-
-[Minimal support provided via the DOGESEC community](https://community.dogesec.com/).
-
 ## License
 
 [Apache 2.0](/LICENSE).

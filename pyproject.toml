@@ -50,5 +50,6 @@ tests = [
     "pytest-subtests",
     "pytest-cov",
     "pytest-django",
-    "schemathesis==4.0.12"
+    "schemathesis==4.0.12",
+    "hypothesis==6.171.0"
 ]

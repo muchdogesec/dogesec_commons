@@ -215,9 +215,10 @@ def test_write_bundle(fake_file, fake_profile):
     assert processor.bundle_file.exists()
 
 
-@pytest.mark.parametrize("use_callback", [False, True])
+@pytest.mark.parametrize("use_before_callback", [False, True])
+@pytest.mark.parametrize("use_after_callback", [False, True])
 @pytest.mark.parametrize("require_resolved", [False, True])
-def test_upload_to_arango(fake_file, fake_profile, use_callback, require_resolved):
+def test_upload_to_arango(fake_file, fake_profile, use_before_callback, use_after_callback, require_resolved):
     processor = StixifyProcessor(fake_file, fake_profile, uuid.uuid4(), report_id="abc")
     processor.bundle_file = Path(processor.tmpdir / "bundle_abc.json")
     processor.bundle_file.write_text("{}")
@@ -229,17 +230,17 @@ def test_upload_to_arango(fake_file, fake_profile, use_callback, require_resolve
         ) as mock_link,
     ):
         mock_instance = mock_s2a.return_value
-        if use_callback:
-            before_upload = MagicMock()
-            processor.upload_to_arango(
-                before_upload=before_upload, require_resolved_embedded_references=require_resolved,
-            )
+        before_upload = MagicMock() if use_before_callback else None
+        after_upload = MagicMock() if use_after_callback else None
+        processor.upload_to_arango(
+            before_upload=before_upload, after_upload=after_upload,
+            require_resolved_embedded_references=require_resolved,
+        )
+        if use_after_callback:
+            mock_instance.run.assert_called_once_with(before_upload=before_upload, after_upload=after_upload)
+        elif use_before_callback:
             mock_instance.run.assert_called_once_with(before_upload=before_upload)
         else:
-            if require_resolved:
-                processor.upload_to_arango(require_resolved_embedded_references=True)
-            else:
-                processor.upload_to_arango()
             mock_instance.run.assert_called_once_with()
         mock_link.assert_called_once_with(
             mock_instance.arango.db,

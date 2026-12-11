@@ -199,7 +199,9 @@ class StixifyProcessor:
         self.bundle_file = self.tmpdir / f"bundle_{self.report_id}.json"
         self.bundle_file.write_text(self.bundle)
 
-    def upload_to_arango(self, *, before_upload=None, require_resolved_embedded_references=False):
+    def upload_to_arango(
+        self, *, before_upload=None, after_upload=None, require_resolved_embedded_references=False,
+    ):
         s2a = Stix2Arango(
             file=str(self.bundle_file),
             database=settings.ARANGODB_DATABASE,
@@ -223,10 +225,12 @@ class StixifyProcessor:
                 f"{self.collection_name}_vertex_collection",
             ),
         )
-        if before_upload is None:
-            s2a.run()
-        else:
+        if after_upload is not None:
+            s2a.run(before_upload=before_upload, after_upload=after_upload)
+        elif before_upload is not None:
             s2a.run(before_upload=before_upload)
+        else:
+            s2a.run()
 
     def __del__(self):
         shutil.rmtree(self.tmpdir)

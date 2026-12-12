@@ -55,6 +55,10 @@ def _replace_refs(obj, replacements):
                     _replace_refs(item, replacements)
 
 
+def _relationship_id(kind, source, target):
+    return f"relationship--{uuid5(UUID_NAMESPACE, f'{kind}+{source}+{target}')}"
+
+
 def reconcile_report_cves(objects, report_id, data, resolved):
     """Return a new report graph and extraction data from successful lookup results.
 
@@ -113,8 +117,7 @@ def reconcile_report_cves(objects, report_id, data, resolved):
         source = replacements.get(obj["source_ref"], obj["source_ref"])
         target = replacements.get(obj["target_ref"], obj["target_ref"])
         if (source, target) != (obj["source_ref"], obj["target_ref"]):
-            key = f"{obj['relationship_type']}+{source}+{target}"
-            replacements[obj["id"]] = f"relationship--{uuid5(UUID_NAMESPACE, key)}"
+            replacements[obj["id"]] = _relationship_id(obj["relationship_type"], source, target)
 
     rebuilt = {}
     for obj in objects:
@@ -154,6 +157,37 @@ def _graph_objects(db, collections, report_id):
     return list(result.values()), revisions
 
 
+def _legacy_missing_edge_endpoints(db, edge_collection, report_id, expected, unresolved, replacements):
+    """Carry forward only unresolved non-CVE endpoints already absent on the same edge."""
+    if not unresolved:
+        return set()
+    edges = db.execute_raw_query(
+        """
+        FOR edge IN @@edge
+            FILTER edge._stixify_report_id == @report_id AND edge._is_ref != TRUE
+            FILTER edge.source_ref IN @unresolved OR edge.target_ref IN @unresolved
+            RETURN [
+                edge.id, edge.relationship_type, edge.source_ref, edge.target_ref,
+                DOCUMENT(edge._from).id, DOCUMENT(edge._to).id
+            ]
+        """,
+        bind_vars={"@edge": edge_collection, "report_id": report_id, "unresolved": sorted(unresolved)},
+    )
+    legacy_missing = set()
+    for edge_id, kind, old_source, old_target, stored_source, stored_target in edges:
+        source = replacements.get(old_source, old_source)
+        target = replacements.get(old_target, old_target)
+        if (source, target) != (old_source, old_target):
+            edge_id = _relationship_id(kind, source, target)
+        if (edge_id, source, target) not in expected:
+            continue
+        if source in unresolved and stored_source is None:
+            legacy_missing.add((edge_id, source, target, None, target))
+        if target in unresolved and stored_target is None:
+            legacy_missing.add((edge_id, source, target, source, None))
+    return legacy_missing
+
+
 def replace_report_graph(file, collection, metadata, objects, revisions, finalize_index):
     profile = file.profile
     relationships = [obj for obj in objects if obj["type"] == "relationship"]
@@ -166,6 +200,15 @@ def replace_report_graph(file, collection, metadata, objects, revisions, finaliz
         (obj["id"], obj["source_ref"], obj["target_ref"]) for obj in relationships
         if cve_ids.intersection((obj["source_ref"], obj["target_ref"]))
     }
+    expected_external_endpoints = {
+        endpoint for _, source, target in expected_edges for endpoint in (source, target)
+        if endpoint not in report_object_ids and not endpoint.startswith("vulnerability--")
+    }
+    canonical = {
+        obj["name"].upper(): obj["id"] for obj in objects
+        if obj["type"] == "vulnerability" and "name" in obj and not obj.get(PENDING_FLAG)
+    }
+    legacy_missing = set()
     importer = Stix2Arango(
         database=settings.ARANGODB_DATABASE,
         collection=collection,
@@ -198,6 +241,15 @@ def replace_report_graph(file, collection, metadata, objects, revisions, finaliz
             importer.object_key_mapping.update(
                 {endpoint: existing_keys[endpoint] for endpoint in external_endpoints & existing_keys.keys()}
             )
+            substitutions = {
+                obj["id"]: canonical[obj["name"].upper()] for obj in documents
+                if obj.get("type") == "vulnerability" and obj.get(PENDING_FLAG)
+                and obj["name"].upper() in canonical
+            }
+            legacy_missing.update(_legacy_missing_edge_endpoints(
+                db, names[1], file.report_id, expected_edges,
+                expected_external_endpoints - existing_keys.keys(), substitutions,
+            ))
         for name in (importer.core_collection_edge, importer.core_collection_vertex):
             ids = db.execute_raw_query(
                 """
@@ -217,7 +269,7 @@ def replace_report_graph(file, collection, metadata, objects, revisions, finaliz
                 FOR edge IN @@edge
                     FILTER edge._stixify_report_id == @report_id
                     FILTER edge._is_ref != TRUE AND edge.id IN @relationship_ids
-                    RETURN [edge.id, DOCUMENT(edge._from).id, DOCUMENT(edge._to).id]
+                    RETURN [edge.id, edge.source_ref, edge.target_ref, DOCUMENT(edge._from).id, DOCUMENT(edge._to).id]
                 """,
                 bind_vars={
                     "@edge": importer.core_collection_edge,
@@ -225,8 +277,16 @@ def replace_report_graph(file, collection, metadata, objects, revisions, finaliz
                     "relationship_ids": [edge[0] for edge in expected_edges],
                 },
             )
-            if expected_edges != {tuple(edge) for edge in edges}:
+            logical_edges = {tuple(edge[:3]) for edge in edges}
+            invalid = [
+                edge for edge in edges
+                if edge[1:3] != edge[3:] and tuple(edge) not in legacy_missing
+            ]
+            if expected_edges != logical_edges or invalid:
                 raise RuntimeError("CVE relationship endpoints failed verification")
+            inherited = {tuple(edge) for edge in edges} & legacy_missing
+            if inherited:
+                logger.info("Preserved %d existing unresolved relationship endpoints in report %s", len(inherited), file.pk)
         finalize_index(db)
 
     importer.run(

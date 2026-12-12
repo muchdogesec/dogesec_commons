@@ -156,11 +156,15 @@ def _graph_objects(db, collections, report_id):
 
 def replace_report_graph(file, collection, metadata, objects, revisions, finalize_index):
     profile = file.profile
+    relationships = [obj for obj in objects if obj["type"] == "relationship"]
+    report_object_ids = {obj["id"] for obj in objects}
+    external_endpoints = {
+        endpoint for obj in relationships for endpoint in (obj["source_ref"], obj["target_ref"])
+    } - report_object_ids
     cve_ids = {obj["id"] for obj in objects if obj["type"] == "vulnerability"}
     expected_edges = {
-        (obj["id"], obj["source_ref"], obj["target_ref"]) for obj in objects
-        if obj["type"] == "relationship"
-        and cve_ids.intersection((obj["source_ref"], obj["target_ref"]))
+        (obj["id"], obj["source_ref"], obj["target_ref"]) for obj in relationships
+        if cve_ids.intersection((obj["source_ref"], obj["target_ref"]))
     }
     importer = Stix2Arango(
         database=settings.ARANGODB_DATABASE,
@@ -187,6 +191,13 @@ def replace_report_graph(file, collection, metadata, objects, revisions, finaliz
         )
         if revisions != {(obj["_id"], obj["_rev"]) for obj in documents}:
             raise ReportBusy("report graph changed during CVE reconciliation")
+        if external_endpoints:
+            # A report can reference objects owned by another report. Seed
+            # their existing Arango keys without copying the other objects.
+            _, existing_keys = importer.resolve_embedded_relationships(relationships)
+            importer.object_key_mapping.update(
+                {endpoint: existing_keys[endpoint] for endpoint in external_endpoints & existing_keys.keys()}
+            )
         for name in (importer.core_collection_edge, importer.core_collection_vertex):
             ids = db.execute_raw_query(
                 """

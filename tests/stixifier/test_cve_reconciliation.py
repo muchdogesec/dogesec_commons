@@ -1,9 +1,12 @@
 from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 from txt2stix.cve import provisional_cve
 
 from dogesec_commons.stixifier.cve_reconciliation import reconcile_report_cves
+from dogesec_commons.stixifier import cve_reconciliation
 
 
 CVE_ID = "CVE-2026-12345"
@@ -65,3 +68,50 @@ def test_repair_historical_cve_and_reconcile_both_relationship_endpoints():
     assert by_type["identity"] == identity
     assert graph == before
     assert reconcile_report_cves(updated, report["id"], saved, {}) == (updated, saved)
+
+
+def test_graph_replacement_resolves_existing_cross_report_endpoints(monkeypatch):
+    report_id = f"report--{uuid4()}"
+    cve_id = f"vulnerability--{uuid4()}"
+    external_id = f"malware--{uuid4()}"
+    relationship_id = f"relationship--{uuid4()}"
+    objects = [
+        {"type": "vulnerability", "id": cve_id},
+        {"type": "relationship", "id": relationship_id, "source_ref": cve_id, "target_ref": external_id},
+    ]
+    file = SimpleNamespace(
+        report_id=report_id, pk=uuid4(),
+        profile=SimpleNamespace(
+            ignore_embedded_relationships=False,
+            ignore_embedded_relationships_smo=True,
+            ignore_embedded_relationships_sro=True,
+            include_embedded_relationships_attributes=[],
+        ),
+    )
+    importer = Mock(
+        core_collection_vertex="reports_vertex_collection",
+        core_collection_edge="reports_edge_collection",
+        arangodb_extra_data={}, object_key_mapping={},
+    )
+    external_key = "reports_vertex_collection/external"
+    importer.resolve_embedded_relationships.return_value = (
+        [], {external_id: external_key, cve_id: "reports_vertex_collection/old"},
+    )
+    service = Mock()
+    service.execute_raw_query.side_effect = [[], [], [], [[relationship_id, cve_id, external_id]]]
+
+    def run(bundle, *, before_upload, after_upload):
+        before_upload(service)
+        assert importer.object_key_mapping == {external_id: external_key}
+        assert external_id not in {obj["id"] for obj in bundle["objects"]}
+        after_upload(service)
+
+    importer.run.side_effect = run
+    monkeypatch.setattr(cve_reconciliation, "Stix2Arango", Mock(return_value=importer))
+    monkeypatch.setattr(cve_reconciliation, "settings", SimpleNamespace(
+        ARANGODB_DATABASE="test", ARANGODB_HOST_URL="http://localhost",
+        ARANGODB_USERNAME="test", ARANGODB_PASSWORD="",
+    ))
+    finalize = Mock()
+    cve_reconciliation.replace_report_graph(file, "reports", {}, objects, set(), finalize)
+    finalize.assert_called_once_with(service)

@@ -1,4 +1,5 @@
 from copy import deepcopy
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
@@ -121,15 +122,20 @@ def test_graph_replacement_resolves_existing_cross_report_endpoints(monkeypatch)
 
 
 @pytest.mark.parametrize(
-    "old_endpoint_present,new_cve_present,should_publish",
-    [(False, True, True), (False, False, False), (True, True, False)],
+    "external_type,old_endpoint_present,new_cve_present,should_publish",
+    [
+        ("domain-name", False, True, True),
+        ("vulnerability", False, True, True),
+        ("domain-name", False, False, False),
+        ("domain-name", True, True, False),
+    ],
 )
 def test_graph_replacement_preserves_only_a_preexisting_missing_counterpart(
-    monkeypatch, old_endpoint_present, new_cve_present, should_publish,
+    monkeypatch, external_type, old_endpoint_present, new_cve_present, should_publish,
 ):
     report_id = f"report--{uuid4()}"
     canonical_id, temporary_id = (f"vulnerability--{uuid4()}" for _ in range(2))
-    external = f"domain-name--{uuid4()}"
+    external = f"{external_type}--{uuid4()}"
     kind = "related-to"
     new_edge_id = cve_reconciliation._relationship_id(kind, external, canonical_id)
     old_edge_id = f"relationship--{uuid4()}"
@@ -180,3 +186,28 @@ def test_graph_replacement_preserves_only_a_preexisting_missing_counterpart(
         with pytest.raises(RuntimeError, match="CVE relationship endpoints failed verification"):
             cve_reconciliation.replace_report_graph(*arguments, finalize)
         finalize.assert_not_called()
+
+
+@pytest.mark.parametrize("heartbeat_error", [None, RuntimeError("transaction closed")])
+def test_index_publication_keeps_graph_open_and_propagates_heartbeat_failure(monkeypatch, heartbeat_error):
+    monkeypatch.setattr(cve_reconciliation, "INDEX_HEARTBEAT_INTERVAL", 0.001)
+    ping = Event()
+    service = Mock()
+
+    def query(*args, **kwargs):
+        ping.set()
+        if heartbeat_error:
+            raise heartbeat_error
+
+    service.execute_raw_query.side_effect = query
+
+    def finalize_index(db):
+        assert db is service
+        assert ping.wait(2)
+
+    if heartbeat_error:
+        with pytest.raises(RuntimeError, match="transaction heartbeat failed"):
+            cve_reconciliation._publish_index_while_graph_is_open(service, finalize_index)
+    else:
+        cve_reconciliation._publish_index_while_graph_is_open(service, finalize_index)
+    service.execute_raw_query.assert_any_call("RETURN 1", cache=False, max_runtime=5)

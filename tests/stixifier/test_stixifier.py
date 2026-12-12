@@ -110,7 +110,8 @@ def test_setup(fake_file, fake_profile):
 
 
 @pytest.mark.parametrize("strict", [False, True])
-def test_txt2stix(fake_file, fake_profile, settings, strict):
+@pytest.mark.parametrize("with_callback", [False, True])
+def test_txt2stix(fake_file, fake_profile, settings, strict, with_callback):
     fake_profile.extractions = ["test-extractor"]
     fake_profile.ai_settings_extractions = ["some-ai-model"]
     fake_profile.ai_content_check_provider = None
@@ -161,7 +162,8 @@ def test_txt2stix(fake_file, fake_profile, settings, strict):
         mock_bundler_cls.return_value = mock_bundler
         mock_run.return_value.content_check = MagicMock()
 
-        result = processor.txt2stix(strict=strict)
+        callback = MagicMock() if with_callback else None
+        result = processor.txt2stix(strict=strict, on_extracted=callback)
 
         assert result == mock_bundler
 
@@ -200,6 +202,7 @@ def test_txt2stix(fake_file, fake_profile, settings, strict):
             ai_extract_if_no_incidence=False,
             txt2stix_data=None,
             strict=strict,
+            **({"on_extracted": callback} if with_callback else {}),
         )
 
         assert processor.txt2stix_data == mock_run.return_value

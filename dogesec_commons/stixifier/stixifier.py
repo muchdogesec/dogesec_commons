@@ -113,7 +113,7 @@ class StixifyProcessor:
         self.md_file = self.tmpdir / f"post_md_{self.report_id or 'file'}.md"
         self.md_file.write_text(self.output_md)
 
-    def txt2stix(self, txt2stix_data=None, *, strict=False) -> txt2stixBundler:
+    def txt2stix(self, txt2stix_data=None, *, strict=False, on_extracted=None) -> txt2stixBundler:
         extractors = all_extractors(self.profile.extractions)
         extractors_map = {}
         for extractor in extractors.values():
@@ -145,6 +145,7 @@ class StixifyProcessor:
             txt2stix.txt2stix.parse_model(model_str)
             for model_str in self.profile.ai_settings_extractions
         ]
+        checkpoint_options = {"on_extracted": on_extracted} if on_extracted is not None else {}
         self.txt2stix_data = txt2stix.txt2stix.run_txt2stix(
             self.bundler,
             input_text,
@@ -162,6 +163,7 @@ class StixifyProcessor:
             ai_extract_if_no_incidence=self.profile.ai_extract_if_no_incidence,
             txt2stix_data=txt2stix_data,
             strict=strict,
+            **checkpoint_options,
         )
         self.incident = self.txt2stix_data.content_check
         self.summary = self.incident and self.incident.summary

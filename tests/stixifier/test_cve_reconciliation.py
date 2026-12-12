@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
+import pytest
 from txt2stix.cve import provisional_cve
 
 from dogesec_commons.stixifier.cve_reconciliation import reconcile_report_cves
@@ -98,7 +99,9 @@ def test_graph_replacement_resolves_existing_cross_report_endpoints(monkeypatch)
         [], {external_id: external_key, cve_id: "reports_vertex_collection/old"},
     )
     service = Mock()
-    service.execute_raw_query.side_effect = [[], [], [], [[relationship_id, cve_id, external_id]]]
+    service.execute_raw_query.side_effect = [
+        [], [], [], [[relationship_id, cve_id, external_id, cve_id, external_id]],
+    ]
 
     def run(bundle, *, before_upload, after_upload):
         before_upload(service)
@@ -115,3 +118,65 @@ def test_graph_replacement_resolves_existing_cross_report_endpoints(monkeypatch)
     finalize = Mock()
     cve_reconciliation.replace_report_graph(file, "reports", {}, objects, set(), finalize)
     finalize.assert_called_once_with(service)
+
+
+@pytest.mark.parametrize(
+    "old_endpoint_present,new_cve_present,should_publish",
+    [(False, True, True), (False, False, False), (True, True, False)],
+)
+def test_graph_replacement_preserves_only_a_preexisting_missing_counterpart(
+    monkeypatch, old_endpoint_present, new_cve_present, should_publish,
+):
+    report_id = f"report--{uuid4()}"
+    canonical_id, temporary_id = (f"vulnerability--{uuid4()}" for _ in range(2))
+    external = f"domain-name--{uuid4()}"
+    kind = "related-to"
+    new_edge_id = cve_reconciliation._relationship_id(kind, external, canonical_id)
+    old_edge_id = f"relationship--{uuid4()}"
+    temporary = {
+        "type": "vulnerability", "id": temporary_id, "name": CVE_ID,
+        cve_reconciliation.PENDING_FLAG: True, "_id": "vertices/temp", "_rev": "previous",
+    }
+    objects = [
+        {"type": "vulnerability", "id": canonical_id, "name": CVE_ID},
+        {"type": "relationship", "id": new_edge_id, "source_ref": external, "target_ref": canonical_id},
+    ]
+    file = SimpleNamespace(
+        report_id=report_id, pk=uuid4(),
+        profile=SimpleNamespace(
+            ignore_embedded_relationships=False, ignore_embedded_relationships_smo=True,
+            ignore_embedded_relationships_sro=True, include_embedded_relationships_attributes=[],
+        ),
+    )
+    importer = Mock(
+        core_collection_vertex="vertices", core_collection_edge="edges",
+        arangodb_extra_data={}, object_key_mapping={},
+    )
+    importer.resolve_embedded_relationships.return_value = ([], {})
+    old_endpoint = external if old_endpoint_present else None
+    stored_cve = canonical_id if new_cve_present else None
+    service = Mock()
+    service.execute_raw_query.side_effect = [
+        [temporary], [[old_edge_id, kind, external, temporary_id, old_endpoint, temporary_id]],
+        [], [], [[new_edge_id, external, canonical_id, None, stored_cve]],
+    ]
+
+    def run(bundle, *, before_upload, after_upload):
+        before_upload(service)
+        after_upload(service)
+
+    importer.run.side_effect = run
+    monkeypatch.setattr(cve_reconciliation, "Stix2Arango", Mock(return_value=importer))
+    monkeypatch.setattr(cve_reconciliation, "settings", SimpleNamespace(
+        ARANGODB_DATABASE="test", ARANGODB_HOST_URL="http://localhost",
+        ARANGODB_USERNAME="test", ARANGODB_PASSWORD="",
+    ))
+    arguments = (file, "reports", {}, objects, {("vertices/temp", "previous")})
+    finalize = Mock()
+    if should_publish:
+        cve_reconciliation.replace_report_graph(*arguments, finalize)
+        finalize.assert_called_once_with(service)
+    else:
+        with pytest.raises(RuntimeError, match="CVE relationship endpoints failed verification"):
+            cve_reconciliation.replace_report_graph(*arguments, finalize)
+        finalize.assert_not_called()

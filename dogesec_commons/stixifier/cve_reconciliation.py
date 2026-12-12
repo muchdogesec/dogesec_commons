@@ -156,6 +156,12 @@ def _graph_objects(db, collections, report_id):
 
 def replace_report_graph(file, collection, metadata, objects, revisions, finalize_index):
     profile = file.profile
+    cve_ids = {obj["id"] for obj in objects if obj["type"] == "vulnerability"}
+    expected_edges = {
+        (obj["id"], obj["source_ref"], obj["target_ref"]) for obj in objects
+        if obj["type"] == "relationship"
+        and cve_ids.intersection((obj["source_ref"], obj["target_ref"]))
+    }
     importer = Stix2Arango(
         database=settings.ARANGODB_DATABASE,
         collection=collection,
@@ -193,10 +199,29 @@ def replace_report_graph(file, collection, metadata, objects, revisions, finaliz
             )
             db.update_is_latest_several_chunked(ids, name, importer.core_collection_edge)
 
+    def verify_and_finalize(db):
+        if expected_edges:
+            edges = db.execute_raw_query(
+                """
+                FOR edge IN @@edge
+                    FILTER edge._stixify_report_id == @report_id
+                    FILTER edge._is_ref != TRUE AND edge.id IN @relationship_ids
+                    RETURN [edge.id, DOCUMENT(edge._from).id, DOCUMENT(edge._to).id]
+                """,
+                bind_vars={
+                    "@edge": importer.core_collection_edge,
+                    "report_id": file.report_id,
+                    "relationship_ids": [edge[0] for edge in expected_edges],
+                },
+            )
+            if expected_edges != {tuple(edge) for edge in edges}:
+                raise RuntimeError("CVE relationship endpoints failed verification")
+        finalize_index(db)
+
     importer.run(
         {"type": "bundle", "objects": objects},
         before_upload=remove_previous_graph,
-        after_upload=finalize_index,
+        after_upload=verify_and_finalize,
     )
 
 

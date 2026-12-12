@@ -1,6 +1,8 @@
 from copy import deepcopy
 from functools import lru_cache
 import logging
+from threading import Event, Thread
+from time import monotonic
 from uuid import uuid5
 
 from arango import ArangoClient
@@ -18,6 +20,8 @@ from txt2stix.cve import CVE_MAPPING, lookup_cve, normalize_cve_id, provisional_
 CVE_EXTRACTORS = {"ai_cve_id", "pattern_cve_id"}
 PENDING_FLAG = "x_txt2stix_provisional"
 LOOKUP_FAILED = object()
+INDEX_HEARTBEAT_INTERVAL = 20
+INDEX_HEARTBEAT_DEADLINE = 300
 logger = logging.getLogger(__name__)
 
 
@@ -158,7 +162,7 @@ def _graph_objects(db, collections, report_id):
 
 
 def _legacy_missing_edge_endpoints(db, edge_collection, report_id, expected, unresolved, replacements):
-    """Carry forward only unresolved non-CVE endpoints already absent on the same edge."""
+    """Carry forward only unresolved external endpoints already absent on the same edge."""
     if not unresolved:
         return set()
     edges = db.execute_raw_query(
@@ -188,6 +192,33 @@ def _legacy_missing_edge_endpoints(db, edge_collection, report_id, expected, unr
     return legacy_missing
 
 
+def _publish_index_while_graph_is_open(db, finalize_index):
+    """Keep the graph stream transaction open during the PostgreSQL-only index write."""
+    done = Event()
+    deadline = monotonic() + INDEX_HEARTBEAT_DEADLINE
+    failures = []
+
+    def heartbeat():
+        while (remaining := deadline - monotonic()) > 0:
+            if done.wait(min(INDEX_HEARTBEAT_INTERVAL, remaining)) or monotonic() >= deadline:
+                return
+            try:
+                db.execute_raw_query("RETURN 1", cache=False, max_runtime=5)
+            except Exception as error:
+                failures.append(error)
+                return
+
+    worker = Thread(target=heartbeat, name="cve-graph-index-heartbeat", daemon=True)
+    worker.start()
+    try:
+        finalize_index(db)
+    finally:
+        done.set()
+        worker.join()
+    if failures:
+        raise RuntimeError("CVE graph transaction heartbeat failed during index publication") from failures[0]
+
+
 def replace_report_graph(file, collection, metadata, objects, revisions, finalize_index):
     profile = file.profile
     relationships = [obj for obj in objects if obj["type"] == "relationship"]
@@ -202,7 +233,7 @@ def replace_report_graph(file, collection, metadata, objects, revisions, finaliz
     }
     expected_external_endpoints = {
         endpoint for _, source, target in expected_edges for endpoint in (source, target)
-        if endpoint not in report_object_ids and not endpoint.startswith("vulnerability--")
+        if endpoint not in report_object_ids
     }
     canonical = {
         obj["name"].upper(): obj["id"] for obj in objects
@@ -248,7 +279,8 @@ def replace_report_graph(file, collection, metadata, objects, revisions, finaliz
             }
             legacy_missing.update(_legacy_missing_edge_endpoints(
                 db, names[1], file.report_id, expected_edges,
-                expected_external_endpoints - existing_keys.keys(), substitutions,
+                expected_external_endpoints - existing_keys.keys() - {obj["id"] for obj in documents},
+                substitutions,
             ))
         for name in (importer.core_collection_edge, importer.core_collection_vertex):
             ids = db.execute_raw_query(
@@ -287,7 +319,7 @@ def replace_report_graph(file, collection, metadata, objects, revisions, finaliz
             inherited = {tuple(edge) for edge in edges} & legacy_missing
             if inherited:
                 logger.info("Preserved %d existing unresolved relationship endpoints in report %s", len(inherited), file.pk)
-        finalize_index(db)
+        _publish_index_while_graph_is_open(db, finalize_index)
 
     importer.run(
         {"type": "bundle", "objects": objects},

@@ -14,6 +14,7 @@ from . import models
 import tempfile
 from file2txt.converter import get_parser_class
 from txt2stix import get_include_path
+from txt2stix.cve import lookup_cve
 from txt2stix.stix import txt2stixBundler
 from txt2stix.ai_extractor.base import BaseAIExtractor
 from stix2arango.stix2arango import Stix2Arango
@@ -133,6 +134,7 @@ class StixifyProcessor:
             created=self.report_prop.created,
             **self.report_prop.kwargs,
         )
+        self.bundler.cve_lookup = lookup_cve
         self.extra_data["_stixify_report_id"] = str(self.bundler.report["id"])
         input_text = txt2stix.utils.remove_links(
             self.output_md,

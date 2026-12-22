@@ -700,9 +700,10 @@ class ArangoDBHelper:
         if self.excluded_report_ids:
             prelude, latest, provenance = self._report_provenance_scope(bind_vars, "@view")
             edge_filters = " AND " + " AND ".join(rel_search_filters) if rel_search_filters else ""
-            eligible_endpoint = "doc._is_latest == TRUE"
-            if self.eligible_report_ids:
-                eligible_endpoint += " OR doc._stixify_report_id IN @eligible_report_ids"
+            version_order = (
+                "{doc}._is_latest DESC, ({doc}.modified || {doc}.created) DESC, "
+                "{doc}._record_modified DESC, {doc}._key DESC"
+            )
             query = f"""
                 {prelude}
                 LET anchor = FIRST(
@@ -710,26 +711,40 @@ class ArangoDBHelper:
                     SEARCH doc.id == @id AND {latest}
                     {provenance}
                     {visible_to_filter}
-                    SORT doc._is_latest DESC, (doc.modified || doc.created) DESC, doc._record_modified DESC, doc._key DESC
+                    SORT {version_order.format(doc="doc")}
                     LIMIT 1
                     RETURN doc._id
                 )
-                LET bundle_ids = FLATTEN(
+                LET selected_edges = (
                     FOR doc IN @@view
                     SEARCH (doc.source_ref == @id OR doc.target_ref == @id) AND {latest}{edge_filters}
                     {provenance}
                     {visible_to_filter}
                     COLLECT id = doc.id INTO edges
                     LET doc = FIRST(FOR edge IN edges[*].doc
-                        SORT edge._is_latest DESC, (edge.modified || edge.created) DESC, edge._record_modified DESC, edge._key DESC
+                        SORT {version_order.format(doc="edge")}
                         RETURN edge
                     )
-                    RETURN [doc._id, doc._from, doc._to]
+                    RETURN KEEP(doc, "_id", "id", "source_ref", "target_ref")
                 )
+                LET endpoint_ids = UNION_DISTINCT(selected_edges[*].source_ref, selected_edges[*].target_ref)
+                LET endpoint_keys = (
+                    FOR doc IN @@view
+                    SEARCH doc.id IN endpoint_ids AND {latest}
+                    {provenance}
+                    {visible_to_filter}
+                    FILTER IS_STRING(doc.id) AND doc.id != @id AND doc.id NOT IN selected_edges[*].id
+                    COLLECT id = doc.id INTO endpoints
+                    LET endpoint = FIRST(FOR candidate IN endpoints[*].doc
+                        SORT {version_order.format(doc="candidate")}
+                        RETURN candidate
+                    )
+                    RETURN endpoint._id
+                )
+                LET bundle_ids = APPEND(selected_edges[*]._id, endpoint_keys)
                 FOR doc IN @@view
                 SEARCH doc._id IN bundle_ids OR doc._id == anchor
                 FILTER anchor != null AND doc._stixify_report_id NOT IN @excluded_report_ids
-                FILTER {eligible_endpoint}
                 // extra_search
                 // visible_to_filter
                 LET sort_doc = KEEP(doc, 'modified', 'created')

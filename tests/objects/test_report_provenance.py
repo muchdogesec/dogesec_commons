@@ -17,9 +17,11 @@ def test_opt_in_graph_provenance_preserves_unrelated_copies():
     withdrawn = f"report--{uuid4()}"
     unrelated = f"report--{uuid4()}"
     scoped = ArangoDBHelper(tag, None, excluded_report_ids=[withdrawn])
+    paired_ids = set()
 
     def insert_pair(collection, kind, **properties):
         object_id = f"{kind}--{uuid4()}"
+        paired_ids.add(object_id)
         docs = []
         for suffix, report, latest in (("old", unrelated, False), ("new", withdrawn, True)):
             doc = {
@@ -54,16 +56,32 @@ def test_opt_in_graph_provenance_preserves_unrelated_copies():
             "source_ref": anchor["id"], "target_ref": independent_only_connected_by_private_edge,
             "_from": f'{vertex_name}/{anchor["_key"]}', "_to": f"{vertex_name}/unrelated-but-not-in-bundle",
         })
+        edges.insert({
+            "_key": "unrelated-edge-to-private-anchor", "type": "relationship",
+            "id": f"relationship--{uuid4()}", "name": "old", "_is_latest": True,
+            "_stixify_report_id": unrelated, "source_ref": private_id, "target_ref": target["id"],
+            "_from": f"{vertex_name}/exclusive", "_to": f'{vertex_name}/{target["_key"]}',
+        })
         list(db.aql.execute(f"FOR doc IN {tag} SEARCH true OPTIONS {{waitForSync: true}} LIMIT 1 RETURN 1"))
         for reader in ("get_scos", "get_sdos", "get_smos", "get_sros"):
-            assert getattr(scoped, reader)().data["objects"], reader
-            assert all(doc["name"] == "old" for doc in getattr(scoped, reader)().data["objects"])
+            scoped_objects = getattr(scoped, reader)().data["objects"]
+            assert scoped_objects, reader
+            assert all(doc["name"] == "old" for doc in scoped_objects)
+            default_objects = {doc["id"]: doc for doc in getattr(original, reader)().data["objects"]}
+            assert all(
+                default_objects[doc["id"]]["name"] == ("new" if doc["id"] in paired_ids else "old")
+                for doc in scoped_objects
+            ), reader
         assert original.get_objects_by_id(anchor["id"]).data["name"] == "new"
+        unscoped_bundle = original.get_object_bundle(anchor["id"]).data["objects"]
+        assert any(doc["id"] == anchor["id"] and doc["name"] == "new" for doc in unscoped_bundle)
         assert scoped.get_objects_by_id(anchor["id"]).data["name"] == "old"
         result = scoped.get_object_bundle(anchor["id"]).data["objects"]
         assert len(result) == 3
         assert {doc["type"] for doc in result} == {"domain-name", "url", "relationship"}
         assert all(doc["name"] == "old" for doc in result)
+        assert original.get_object_bundle(private_id).data["objects"]
+        assert scoped.get_object_bundle(private_id).data["objects"] == []
     finally:
         db.delete_view(tag)
         db.delete_collection(edge_name)

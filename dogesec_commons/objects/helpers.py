@@ -718,7 +718,7 @@ class ArangoDBHelper:
                 )
                 FOR doc IN @@view
                 SEARCH doc._id IN bundle_ids OR doc._id == anchor
-                FILTER doc._stixify_report_id NOT IN @excluded_report_ids
+                FILTER anchor != null AND doc._stixify_report_id NOT IN @excluded_report_ids
                 // extra_search
                 // visible_to_filter
                 LET sort_doc = KEEP(doc, 'modified', 'created')

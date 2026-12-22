@@ -16,7 +16,9 @@ def test_opt_in_graph_provenance_preserves_unrelated_copies():
     })
     withdrawn = f"report--{uuid4()}"
     unrelated = f"report--{uuid4()}"
-    scoped = ArangoDBHelper(tag, None, excluded_report_ids=[withdrawn])
+    private_report = f"report--{uuid4()}"
+    no_eligibility = ArangoDBHelper(tag, None, excluded_report_ids=[withdrawn])
+    scoped = ArangoDBHelper(tag, None, excluded_report_ids=[withdrawn], eligible_report_ids=[unrelated])
     paired_ids = set()
 
     def insert_pair(collection, kind, **properties):
@@ -30,6 +32,10 @@ def test_opt_in_graph_provenance_preserves_unrelated_copies():
             }
             collection.insert(doc)
             docs.append(doc)
+        collection.insert({
+            **docs[0], "_key": f"{kind}-private", "name": "private",
+            "_stixify_report_id": private_report, "modified": "2026-08-01T00:00:00Z",
+        })
         return docs
 
     try:
@@ -56,6 +62,17 @@ def test_opt_in_graph_provenance_preserves_unrelated_copies():
             "source_ref": anchor["id"], "target_ref": independent_only_connected_by_private_edge,
             "_from": f'{vertex_name}/{anchor["_key"]}', "_to": f"{vertex_name}/unrelated-but-not-in-bundle",
         })
+        hidden_adjacent = f"indicator--{uuid4()}"
+        vertices.insert({
+            "_key": "hidden-adjacent", "type": "indicator", "id": hidden_adjacent,
+            "_is_latest": False, "_stixify_report_id": private_report,
+        })
+        edges.insert({
+            "_key": "unrelated-edge-to-private-history", "type": "relationship",
+            "id": f"relationship--{uuid4()}", "name": "old", "_is_latest": True,
+            "_stixify_report_id": unrelated, "source_ref": anchor["id"], "target_ref": hidden_adjacent,
+            "_from": f'{vertex_name}/{anchor["_key"]}', "_to": f"{vertex_name}/hidden-adjacent",
+        })
         edges.insert({
             "_key": "unrelated-edge-to-private-anchor", "type": "relationship",
             "id": f"relationship--{uuid4()}", "name": "old", "_is_latest": True,
@@ -77,7 +94,9 @@ def test_opt_in_graph_provenance_preserves_unrelated_copies():
         assert any(doc["id"] == anchor["id"] and doc["name"] == "new" for doc in unscoped_bundle)
         assert scoped.get_objects_by_id(anchor["id"]).data["name"] == "old"
         result = scoped.get_object_bundle(anchor["id"]).data["objects"]
-        assert len(result) == 3
+        assert len(result) == 4
+        assert hidden_adjacent not in {doc["id"] for doc in result}
+        assert no_eligibility.get_object_bundle(anchor["id"]).data["objects"] == []
         assert {doc["type"] for doc in result} == {"domain-name", "url", "relationship"}
         assert all(doc["name"] == "old" for doc in result)
         assert original.get_object_bundle(private_id).data["objects"]

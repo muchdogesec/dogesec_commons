@@ -360,8 +360,11 @@ class ArangoDBHelper:
     client = ArangoClient(hosts=settings.ARANGODB_HOST_URL)
     DB_NAME = conf.DB_NAME
 
-    def __init__(self, collection, request, result_key="objects", *, excluded_report_ids=()) -> None:
+    def __init__(
+        self, collection, request, result_key="objects", *, excluded_report_ids=(), eligible_report_ids=(),
+    ) -> None:
         self.excluded_report_ids = tuple(excluded_report_ids)
+        self.eligible_report_ids = tuple(eligible_report_ids)
         self.collection = collection
         self.db = self.client.db(
             self.DB_NAME,
@@ -415,6 +418,10 @@ class ArangoDBHelper:
         if not self.excluded_report_ids:
             return "", "doc._is_latest == TRUE", ""
         bind_vars["excluded_report_ids"] = self.excluded_report_ids
+        restriction = "FILTER doc._stixify_report_id NOT IN @excluded_report_ids"
+        if not self.eligible_report_ids:
+            return "", "doc._is_latest == TRUE", restriction
+        bind_vars["eligible_report_ids"] = self.eligible_report_ids
         prelude = f"""
             LET excluded_latest_ids = (
                 FOR prior IN @{collection}
@@ -425,8 +432,8 @@ class ArangoDBHelper:
         return (
             prelude,
             "true",
-            "FILTER doc._stixify_report_id NOT IN @excluded_report_ids "
-            "FILTER doc._is_latest == TRUE OR doc.id IN excluded_latest_ids",
+            f"{restriction} FILTER doc._is_latest == TRUE OR "
+            "(doc.id IN excluded_latest_ids AND doc._stixify_report_id IN @eligible_report_ids)",
         )
 
     def get_scos(self, matcher={}):
@@ -693,6 +700,9 @@ class ArangoDBHelper:
         if self.excluded_report_ids:
             prelude, latest, provenance = self._report_provenance_scope(bind_vars, "@view")
             edge_filters = " AND " + " AND ".join(rel_search_filters) if rel_search_filters else ""
+            eligible_endpoint = "doc._is_latest == TRUE"
+            if self.eligible_report_ids:
+                eligible_endpoint += " OR doc._stixify_report_id IN @eligible_report_ids"
             query = f"""
                 {prelude}
                 LET anchor = FIRST(
@@ -719,6 +729,7 @@ class ArangoDBHelper:
                 FOR doc IN @@view
                 SEARCH doc._id IN bundle_ids OR doc._id == anchor
                 FILTER anchor != null AND doc._stixify_report_id NOT IN @excluded_report_ids
+                FILTER {eligible_endpoint}
                 // extra_search
                 // visible_to_filter
                 LET sort_doc = KEEP(doc, 'modified', 'created')
@@ -784,7 +795,7 @@ class ArangoDBHelper:
             bind_vars["sco_types"] = list(SCO_TYPES)
             if self.excluded_report_ids:
                 search_filters[0] = latest
-                provenance += " OR doc._target_type IN @sco_types OR doc._source_type IN @sco_types"
+                bind_vars.pop("sco_types")
 
         if q := self.query.get("visible_to"):
             bind_vars["visible_to"] = q

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dogesec_commons"
-version = "1.5.14"
+version = "1.5.15"
 authors = [
   { name = "dogesec" }
 ]

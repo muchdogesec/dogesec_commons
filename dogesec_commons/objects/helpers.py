@@ -235,6 +235,11 @@ class ArangoQueryTimedOut(APIException):
     wait = 5
 
 
+class HistoricalProvenanceUnavailable(ArangoQueryTimedOut):
+    default_detail = "The graph historical provenance query exceeded its budget."
+    default_code = "historical_provenance_unavailable"
+
+
 class ArangoDBHelper:
     max_page_size = conf.MAXIMUM_PAGE_SIZE
     page_size = conf.DEFAULT_PAGE_SIZE
@@ -415,7 +420,9 @@ class ArangoDBHelper:
         offset = (page - 1) * count
         return offset, count
 
-    def discover_historical_report_ids(self, *, object_id=None, object_types=(), limit=256):
+    def discover_historical_report_ids(
+        self, *, object_id=None, object_types=(), bundle=False, limit=256,
+    ):
         """Return the complete bounded set of historical report candidates, or None."""
         if not self.excluded_report_ids:
             return []
@@ -427,7 +434,26 @@ class ArangoDBHelper:
             "ceiling": limit + 1,
         }
         kind_filter = ""
-        if object_id is not None:
+        bundle_scope = ""
+        bundle_limit = "false"
+        if bundle:
+            if object_id is None:
+                raise ValueError("Bundle provenance requires an anchor object ID")
+            bind_vars["object_id"] = object_id
+            bundle_scope = """
+                LET adjacent = (
+                    FOR edge IN @@view
+                    SEARCH edge.source_ref == @object_id OR edge.target_ref == @object_id
+                    FILTER edge._stixify_report_id NOT IN @excluded
+                    COLLECT id = edge.id, source = edge.source_ref, target = edge.target_ref
+                    LIMIT @ceiling
+                    RETURN [id, source, target]
+                )
+                LET bundle_ids = UNION_DISTINCT([@object_id], FLATTEN(adjacent))
+            """
+            kind_filter = "AND current.id IN bundle_ids"
+            bundle_limit = "LENGTH(adjacent) >= @ceiling"
+        elif object_id is not None:
             kind_filter = "AND current.id == @object_id"
             bind_vars["object_id"] = object_id
         elif object_types:
@@ -436,6 +462,7 @@ class ArangoDBHelper:
         try:
             result = self.execute_query(
                 f"""
+                {bundle_scope}
                 LET affected = (
                     FOR current IN @@view
                     SEARCH current._stixify_report_id IN @excluded AND current._is_latest == TRUE {kind_filter}
@@ -443,7 +470,8 @@ class ArangoDBHelper:
                     LIMIT @ceiling
                     RETURN id
                 )
-                LET candidates = LENGTH(affected) < @ceiling ? (
+                LET complete_scope = NOT ({bundle_limit}) AND LENGTH(affected) < @ceiling
+                LET candidates = complete_scope ? (
                     FOR historical IN @@view
                     SEARCH historical.id IN affected
                     FILTER historical._is_latest != TRUE
@@ -452,7 +480,7 @@ class ArangoDBHelper:
                     LIMIT @ceiling
                     RETURN report
                 ) : []
-                RETURN LENGTH(affected) >= @ceiling OR LENGTH(candidates) >= @ceiling ? null : candidates
+                RETURN NOT complete_scope OR LENGTH(candidates) >= @ceiling ? null : candidates
                 """,
                 bind_vars=bind_vars, paginate=False, max_runtime=1,
             )
@@ -460,10 +488,14 @@ class ArangoDBHelper:
             return None
         return result[0]
 
-    def _eligible_historical_provenance(self, *, object_id=None, object_types=()):
+    def _eligible_historical_provenance(self, *, object_id=None, object_types=(), bundle=False):
         if self.historical_report_eligibility is None:
             return self.eligible_report_ids
-        candidates = self.discover_historical_report_ids(object_id=object_id, object_types=object_types)
+        candidates = self.discover_historical_report_ids(
+            object_id=object_id, object_types=object_types, bundle=bundle,
+        )
+        if candidates is None:
+            raise HistoricalProvenanceUnavailable()
         if not candidates:
             return ()
         admitted = set(self.historical_report_eligibility(candidates))
@@ -760,7 +792,8 @@ class ArangoDBHelper:
             RETURN KEEP(doc, KEYS(doc, TRUE))
         """
         if self.excluded_report_ids:
-            prelude, latest, provenance = self._report_provenance_scope(bind_vars, "@view")
+            eligible = self._eligible_historical_provenance(object_id=stix_id, bundle=True)
+            prelude, latest, provenance = self._report_provenance_scope(bind_vars, "@view", eligible_report_ids=eligible)
             edge_filters = " AND " + " AND ".join(rel_search_filters) if rel_search_filters else ""
             version_order = (
                 "{doc}._is_latest DESC, ({doc}.modified || {doc}.created) DESC, "

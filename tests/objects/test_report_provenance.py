@@ -1,9 +1,11 @@
 from uuid import uuid4
 
+import pytest
+
 from rest_framework.request import Request
 from rest_framework.test import APIRequestFactory
 
-from dogesec_commons.objects.helpers import ArangoDBHelper
+from dogesec_commons.objects.helpers import ArangoDBHelper, HistoricalProvenanceUnavailable
 
 
 def test_opt_in_graph_provenance_preserves_unrelated_copies():
@@ -20,8 +22,9 @@ def test_opt_in_graph_provenance_preserves_unrelated_copies():
     withdrawn = f"report--{uuid4()}"
     unrelated = f"report--{uuid4()}"
     private_report = f"report--{uuid4()}"
+    target_public = f"report--{uuid4()}"
     no_eligibility = ArangoDBHelper(tag, None, excluded_report_ids=[withdrawn])
-    scoped = ArangoDBHelper(tag, None, excluded_report_ids=[withdrawn], eligible_report_ids=[unrelated])
+    scoped = ArangoDBHelper(tag, None, excluded_report_ids=[withdrawn], eligible_report_ids=[unrelated, target_public])
     paired_ids = set()
 
     def insert_pair(collection, kind, **properties):
@@ -46,6 +49,8 @@ def test_opt_in_graph_provenance_preserves_unrelated_copies():
             insert_pair(vertices, kind)
         anchor, _ = insert_pair(vertices, "domain-name")
         target, withdrawn_target = insert_pair(vertices, "url")
+        target["_stixify_report_id"] = target_public
+        vertices.update(target)
         private_id = f"indicator--{uuid4()}"
         vertices.insert({
             "_key": "exclusive", "type": "indicator", "id": private_id,
@@ -99,7 +104,7 @@ def test_opt_in_graph_provenance_preserves_unrelated_copies():
         discovered = []
         def authorize(candidates):
             discovered.append(set(candidates))
-            return [unrelated]
+            return [unrelated, target_public]
 
         bounded = ArangoDBHelper(
             tag, None, excluded_report_ids=[withdrawn], historical_report_eligibility=authorize,
@@ -108,6 +113,20 @@ def test_opt_in_graph_provenance_preserves_unrelated_copies():
         assert discovered[-1] == {unrelated, private_report}
         assert all(obj["name"] == "old" for obj in bounded.get_scos().data["objects"])
         assert bounded.discover_historical_report_ids(object_id=anchor["id"], limit=1) is None
+        bounded_bundle = bounded.get_object_bundle(anchor["id"]).data["objects"]
+        assert target_public in discovered[-1]
+        assert [doc["name"] for doc in bounded_bundle if doc["id"] == target["id"]] == ["old"]
+        assert bounded.discover_historical_report_ids(object_id=anchor["id"], bundle=True, limit=1) is None
+        saturated = ArangoDBHelper(
+            tag, None, excluded_report_ids=[withdrawn],
+            historical_report_eligibility=lambda _: pytest.fail("Partial candidates reached SQL eligibility"),
+        )
+        saturated.discover_historical_report_ids = lambda **scope: bounded.discover_historical_report_ids(
+            **scope, limit=1,
+        )
+        with pytest.raises(HistoricalProvenanceUnavailable) as unavailable:
+            saturated.get_object_bundle(anchor["id"])
+        assert unavailable.value.status_code == 503
         assert original.get_objects_by_id(anchor["id"]).data["name"] == "new"
         unscoped_bundle = original.get_object_bundle(anchor["id"]).data["objects"]
         assert any(doc["id"] == anchor["id"] and doc["name"] == "new" for doc in unscoped_bundle)
@@ -136,7 +155,7 @@ def test_opt_in_graph_provenance_preserves_unrelated_copies():
         for page in range(1, 5):
             request = Request(factory.get("/", {"visible_to": reader_id, "page": page, "page_size": 1}))
             paged_scope = ArangoDBHelper(
-                tag, request, excluded_report_ids=[withdrawn], eligible_report_ids=[unrelated],
+                tag, request, excluded_report_ids=[withdrawn], historical_report_eligibility=authorize,
             )
             response = paged_scope.get_object_bundle(anchor["id"]).data
             assert response["total_results_count"] == 4

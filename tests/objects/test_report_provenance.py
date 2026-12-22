@@ -96,6 +96,18 @@ def test_opt_in_graph_provenance_preserves_unrelated_copies():
                 default_objects[doc["id"]]["name"] == ("new" if doc["id"] in paired_ids else "old")
                 for doc in scoped_objects
             ), reader
+        discovered = []
+        def authorize(candidates):
+            discovered.append(set(candidates))
+            return [unrelated]
+
+        bounded = ArangoDBHelper(
+            tag, None, excluded_report_ids=[withdrawn], historical_report_eligibility=authorize,
+        )
+        assert bounded.get_objects_by_id(anchor["id"]).data["name"] == "old"
+        assert discovered[-1] == {unrelated, private_report}
+        assert all(obj["name"] == "old" for obj in bounded.get_scos().data["objects"])
+        assert bounded.discover_historical_report_ids(object_id=anchor["id"], limit=1) is None
         assert original.get_objects_by_id(anchor["id"]).data["name"] == "new"
         unscoped_bundle = original.get_object_bundle(anchor["id"]).data["objects"]
         assert any(doc["id"] == anchor["id"] and doc["name"] == "new" for doc in unscoped_bundle)

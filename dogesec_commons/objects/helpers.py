@@ -360,7 +360,8 @@ class ArangoDBHelper:
     client = ArangoClient(hosts=settings.ARANGODB_HOST_URL)
     DB_NAME = conf.DB_NAME
 
-    def __init__(self, collection, request, result_key="objects") -> None:
+    def __init__(self, collection, request, result_key="objects", *, excluded_report_ids=()) -> None:
+        self.excluded_report_ids = tuple(excluded_report_ids)
         self.collection = collection
         self.db = self.client.db(
             self.DB_NAME,
@@ -408,6 +409,25 @@ class ArangoDBHelper:
             raise ValidationError(dict(error=f"unable to serve page `{page}`;"))
         offset = (page - 1) * count
         return offset, count
+
+    def _report_provenance_scope(self, bind_vars, collection="@collection"):
+        """Return query fragments for eligible report provenance and version fallback."""
+        if not self.excluded_report_ids:
+            return "", "doc._is_latest == TRUE", ""
+        bind_vars["excluded_report_ids"] = self.excluded_report_ids
+        prelude = f"""
+            LET excluded_latest_ids = (
+                FOR prior IN @{collection}
+                SEARCH prior._stixify_report_id IN @excluded_report_ids AND prior._is_latest == TRUE
+                RETURN DISTINCT prior.id
+            )
+        """
+        return (
+            prelude,
+            "true",
+            "FILTER doc._stixify_report_id NOT IN @excluded_report_ids "
+            "FILTER doc._is_latest == TRUE OR doc.id IN excluded_latest_ids",
+        )
 
     def get_scos(self, matcher={}):
         types = SCO_TYPES
@@ -462,8 +482,11 @@ class ArangoDBHelper:
         if other_filters:
             other_filters = "FILTER " + " AND ".join(other_filters)
 
+        prelude, latest, provenance = self._report_provenance_scope(bind_vars)
         query = f"""
-            FOR doc in @@collection SEARCH doc.type IN @types AND doc._is_latest == TRUE
+            {prelude}
+            FOR doc in @@collection SEARCH doc.type IN @types AND {latest}
+            {provenance}
             {other_filters or ""}
 
             COLLECT id = doc.id INTO docs
@@ -483,11 +506,12 @@ class ArangoDBHelper:
             "@collection": self.collection,
             "types": list(types),
         }
-        other_filters = {}
+        prelude, latest, provenance = self._report_provenance_scope(bind_vars)
         query = f"""
+            {prelude}
             FOR doc in @@collection
-            SEARCH doc.type IN @types AND doc._is_latest == TRUE
-            {other_filters or ""}
+            SEARCH doc.type IN @types AND {latest}
+            {provenance}
 
 
             COLLECT id = doc.id INTO docs
@@ -512,7 +536,8 @@ class ArangoDBHelper:
             "types": list(types),
         }
         other_filters = []
-        search_filters = ["doc._is_latest == TRUE"]
+        prelude, latest, provenance = self._report_provenance_scope(bind_vars)
+        search_filters = [latest]
         if term := self.query.get("labels"):
             bind_vars["labels"] = term.lower()
             other_filters.append(
@@ -575,8 +600,10 @@ class ArangoDBHelper:
             other_filters = "FILTER " + " AND ".join(other_filters)
 
         query = f"""
+            {prelude}
             FOR doc in @@collection
             SEARCH doc.type IN @types AND {' AND '.join(search_filters)}
+            {provenance}
             {other_filters or ""}
 
             
@@ -602,14 +629,18 @@ class ArangoDBHelper:
                 visible_to=visible_to, marking_visible_to_all=TLP_VISIBLE_TO_ALL
             )
 
-        query = """
+        prelude, latest, provenance = self._report_provenance_scope(bind_vars, "@view")
+        order = "SORT doc._is_latest DESC, (doc.modified || doc.created) DESC, doc._record_modified DESC, doc._key DESC" if provenance else ""
+        query = f"""
+            {prelude}
             FOR doc in @@view
-            SEARCH doc.id == @id AND doc._is_latest == TRUE
-            #visible_to_filter
+            SEARCH doc.id == @id AND {latest}
+            {visible_to_filter}
+            {provenance}
+            {order}
             LIMIT 1
             RETURN KEEP(doc, KEYS(doc, true))
         """
-        query = query.replace("#visible_to_filter", visible_to_filter)
         objs = self.execute_query(query, bind_vars=bind_vars, paginate=False)
         if not objs:
             raise NotFound(dict(error=f"No object with id `{id}`"))
@@ -659,6 +690,42 @@ class ArangoDBHelper:
             LIMIT @offset, @count
             RETURN KEEP(doc, KEYS(doc, TRUE))
         """
+        if self.excluded_report_ids:
+            prelude, latest, provenance = self._report_provenance_scope(bind_vars, "@view")
+            edge_filters = " AND " + " AND ".join(rel_search_filters) if rel_search_filters else ""
+            query = f"""
+                {prelude}
+                LET anchor = FIRST(
+                    FOR doc IN @@view
+                    SEARCH doc.id == @id AND {latest}
+                    {provenance}
+                    {visible_to_filter}
+                    SORT doc._is_latest DESC, (doc.modified || doc.created) DESC, doc._record_modified DESC, doc._key DESC
+                    LIMIT 1
+                    RETURN doc._id
+                )
+                LET bundle_ids = FLATTEN(
+                    FOR doc IN @@view
+                    SEARCH (doc.source_ref == @id OR doc.target_ref == @id) AND {latest}{edge_filters}
+                    {provenance}
+                    {visible_to_filter}
+                    COLLECT id = doc.id INTO edges
+                    LET doc = FIRST(FOR edge IN edges[*].doc
+                        SORT edge._is_latest DESC, (edge.modified || edge.created) DESC, edge._record_modified DESC, edge._key DESC
+                        RETURN edge
+                    )
+                    RETURN [doc._id, doc._from, doc._to]
+                )
+                FOR doc IN @@view
+                SEARCH doc._id IN bundle_ids OR doc._id == anchor
+                FILTER doc._stixify_report_id NOT IN @excluded_report_ids
+                // extra_search
+                // visible_to_filter
+                LET sort_doc = KEEP(doc, 'modified', 'created')
+                // sort_stmt
+                LIMIT @offset, @count
+                RETURN KEEP(doc, KEYS(doc, TRUE))
+            """
         if rel_search_filters:
             query = query.replace(
                 "/* rel_search_extras */", " AND " + " AND ".join(rel_search_filters)
@@ -682,7 +749,8 @@ class ArangoDBHelper:
             "@collection": self.collection,
         }
 
-        search_filters = ["doc._is_latest == TRUE"]
+        prelude, latest, provenance = self._report_provenance_scope(bind_vars)
+        search_filters = [latest]
 
         if terms := self.query_as_array("source_ref_type"):
             bind_vars["source_ref_type"] = terms
@@ -714,6 +782,9 @@ class ArangoDBHelper:
                 "(doc._is_latest == TRUE OR doc._target_type IN @sco_types OR doc._source_type IN @sco_types)"
             )
             bind_vars["sco_types"] = list(SCO_TYPES)
+            if self.excluded_report_ids:
+                search_filters[0] = latest
+                provenance += " OR doc._target_type IN @sco_types OR doc._source_type IN @sco_types"
 
         if q := self.query.get("visible_to"):
             bind_vars["visible_to"] = q
@@ -721,8 +792,10 @@ class ArangoDBHelper:
             search_filters.append(VISIBLE_TO_SEARCH_FILTER)
 
         query = f"""
+            {prelude}
             FOR doc in @@collection
             SEARCH doc.type == 'relationship' AND { ' AND '.join(search_filters) }
+            {provenance}
 
             COLLECT id = doc.id INTO docs
             LET doc = FIRST(FOR d in docs[*].doc SORT d.modified OR d.created DESC, d._record_modified DESC RETURN d)

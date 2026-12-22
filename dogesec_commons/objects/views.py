@@ -305,6 +305,11 @@ OBJ404_RESP_SCHEMA = OpenApiResponse(
                 ],
             )
 
+class ObjectGraphReadMixin:
+    def read_graph(self, request):
+        return ArangoDBHelper(conf.ARANGODB_DATABASE_VIEW, request)
+
+
 @extend_schema_view(
     retrieve=extend_schema(
         summary="Get a STIX Object",
@@ -340,19 +345,19 @@ OBJ404_RESP_SCHEMA = OpenApiResponse(
         ],
     ),
 )
-class SingleObjectView(viewsets.ViewSet):
+class SingleObjectView(ObjectGraphReadMixin, viewsets.ViewSet):
     lookup_url_kwarg = "object_id"
     openapi_tags = ["Objects"]
     lookup_value_regex = OBJECT_ID_PATTERN
 
     def retrieve(self, request, *args, **kwargs):
-        return ArangoDBHelper(conf.ARANGODB_DATABASE_VIEW, request).get_objects_by_id(
+        return self.read_graph(request).get_objects_by_id(
             kwargs.get(self.lookup_url_kwarg)
         )
 
     @decorators.action(detail=True, methods=["GET"])
     def bundle(self, request, *args, **kwargs):
-        return ArangoDBHelper(conf.ARANGODB_DATABASE_VIEW, request).get_object_bundle(
+        return self.read_graph(request).get_object_bundle(
             kwargs.get(self.lookup_url_kwarg)
         )
 
@@ -460,16 +465,16 @@ class ObjectsWithReportsView(SingleObjectView):
         ),
     ),
 )
-class SDOView(viewsets.ViewSet):
+class SDOView(ObjectGraphReadMixin, viewsets.ViewSet):
     skip_list_view = True
     openapi_tags = ["Objects"]
 
     def list(self, request, *args, **kwargs):
-        return ArangoDBHelper(conf.ARANGODB_DATABASE_VIEW, request).get_sdos()
+        return self.read_graph(request).get_sdos()
 
     @decorators.action(methods=["GET"], detail=False)
     def knowledgebases(self, request, *args, **kwargs):
-        return ArangoDBHelper(conf.ARANGODB_DATABASE_VIEW, request).get_sdos(ttps=True)
+        return self.read_graph(request).get_sdos(ttps=True)
 
 
 @extend_schema_view(
@@ -512,7 +517,7 @@ class SDOView(viewsets.ViewSet):
         ),
     ),
 )
-class SCOView(viewsets.ViewSet):
+class SCOView(ObjectGraphReadMixin, viewsets.ViewSet):
     skip_list_view = True
     openapi_tags = ["Objects"]
 
@@ -520,7 +525,7 @@ class SCOView(viewsets.ViewSet):
         matcher = {}
         if post_id := request.query_params.dict().get("post_id"):
             matcher["_obstracts_post_id"] = post_id
-        return ArangoDBHelper(conf.ARANGODB_DATABASE_VIEW, request).get_scos(
+        return self.read_graph(request).get_scos(
             matcher=matcher
         )
 
@@ -538,12 +543,12 @@ class SCOView(viewsets.ViewSet):
         ),
     )
 )
-class SMOView(viewsets.ViewSet):
+class SMOView(ObjectGraphReadMixin, viewsets.ViewSet):
     skip_list_view = True
     openapi_tags = ["Objects"]
 
     def list(self, request, *args, **kwargs):
-        return ArangoDBHelper(conf.ARANGODB_DATABASE_VIEW, request).get_smos()
+        return self.read_graph(request).get_smos()
 
 
 @extend_schema_view(
@@ -560,9 +565,9 @@ class SMOView(viewsets.ViewSet):
         ),
     ),
 )
-class SROView(viewsets.ViewSet):
+class SROView(ObjectGraphReadMixin, viewsets.ViewSet):
     skip_list_view = True
     openapi_tags = ["Objects"]
 
     def list(self, request, *args, **kwargs):
-        return ArangoDBHelper(conf.ARANGODB_DATABASE_VIEW, request).get_sros()
+        return self.read_graph(request).get_sros()

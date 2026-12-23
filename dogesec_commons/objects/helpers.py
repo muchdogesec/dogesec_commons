@@ -235,6 +235,11 @@ class ArangoQueryTimedOut(APIException):
     wait = 5
 
 
+class ArangoQueryMemoryExceeded(ArangoQueryTimedOut):
+    default_detail = "The graph query exceeded its memory budget."
+    default_code = "arango_query_memory_limit"
+
+
 class HistoricalProvenanceUnavailable(ArangoQueryTimedOut):
     default_detail = "The graph historical provenance query exceeded its budget."
     default_code = "historical_provenance_unavailable"
@@ -244,6 +249,8 @@ class ArangoDBHelper:
     max_page_size = conf.MAXIMUM_PAGE_SIZE
     page_size = conf.DEFAULT_PAGE_SIZE
     SRO_OBJECTS_ONLY_LATEST = getattr(settings, "SRO_OBJECTS_ONLY_LATEST", True)
+    PROVENANCE_QUERY_MAX_RUNTIME = 1
+    PROVENANCE_QUERY_MEMORY_LIMIT = 16 * 1024 * 1024
     STIX_OBJECT_SCHEMA = {
         "type": "object",
         "properties": {
@@ -383,18 +390,24 @@ class ArangoDBHelper:
         self.query = request.query_params.dict() if request else dict()
         self.page, self.count = self.get_page_params(self.query)
 
-    def execute_query(self, query, bind_vars=None, paginate=True, *, max_runtime=None):
+    def execute_query(self, query, bind_vars=None, paginate=True, *, max_runtime=None, memory_limit=None):
         bind_vars = {} if bind_vars is None else bind_vars
         if paginate:
             bind_vars["offset"], bind_vars["count"] = self.get_offset_and_count(
                 self.count, self.page
             )
-        options = {} if max_runtime is None else {"max_runtime": max_runtime}
+        options = {}
+        if max_runtime is not None:
+            options["max_runtime"] = max_runtime
+        if memory_limit is not None:
+            options["memory_limit"] = memory_limit
         try:
             cursor = self.db.aql.execute(
                 query, bind_vars=bind_vars, count=True, full_count=True, **options
             )
         except Exception as error:
+            if memory_limit is not None and isinstance(error, AQLQueryExecuteError) and error.error_code == 32:
+                raise ArangoQueryMemoryExceeded() from None
             if (
                 max_runtime is not None
                 and isinstance(error, AQLQueryExecuteError)
@@ -435,7 +448,6 @@ class ArangoDBHelper:
         }
         kind_filter = ""
         bundle_scope = ""
-        bundle_limit = "false"
         if bundle:
             if object_id is None:
                 raise ValueError("Bundle provenance requires an anchor object ID")
@@ -445,14 +457,11 @@ class ArangoDBHelper:
                     FOR edge IN @@view
                     SEARCH edge.source_ref == @object_id OR edge.target_ref == @object_id
                     FILTER edge._stixify_report_id NOT IN @excluded
-                    COLLECT id = edge.id, source = edge.source_ref, target = edge.target_ref
-                    LIMIT @ceiling
-                    RETURN [id, source, target]
+                    RETURN [edge.id, edge.source_ref, edge.target_ref]
                 )
                 LET bundle_ids = UNION_DISTINCT([@object_id], FLATTEN(adjacent))
             """
             kind_filter = "AND current.id IN bundle_ids"
-            bundle_limit = "LENGTH(adjacent) >= @ceiling"
         elif object_id is not None:
             kind_filter = "AND current.id == @object_id"
             bind_vars["object_id"] = object_id
@@ -470,7 +479,7 @@ class ArangoDBHelper:
                     LIMIT @ceiling
                     RETURN id
                 )
-                LET complete_scope = NOT ({bundle_limit}) AND LENGTH(affected) < @ceiling
+                LET complete_scope = LENGTH(affected) < @ceiling
                 LET candidates = complete_scope ? (
                     FOR historical IN @@view
                     SEARCH historical.id IN affected
@@ -482,7 +491,8 @@ class ArangoDBHelper:
                 ) : []
                 RETURN NOT complete_scope OR LENGTH(candidates) >= @ceiling ? null : candidates
                 """,
-                bind_vars=bind_vars, paginate=False, max_runtime=1,
+                bind_vars=bind_vars, paginate=False, max_runtime=self.PROVENANCE_QUERY_MAX_RUNTIME,
+                memory_limit=self.PROVENANCE_QUERY_MEMORY_LIMIT,
             )
         except ArangoQueryTimedOut:
             return None
@@ -799,6 +809,8 @@ class ArangoDBHelper:
                 "{doc}._is_latest DESC, ({doc}.modified || {doc}.created) DESC, "
                 "{doc}._record_modified DESC, {doc}._key DESC"
             )
+            # MAX compares the version tuple lexicographically. The unique key
+            # breaks ties before any trailing fields carried into the result.
             query = f"""
                 {prelude}
                 LET anchor = FIRST(
@@ -815,26 +827,27 @@ class ArangoDBHelper:
                     SEARCH (doc.source_ref == @id OR doc.target_ref == @id) AND {latest}{edge_filters}
                     {provenance}
                     {visible_to_filter}
-                    COLLECT id = doc.id INTO edges
-                    LET doc = FIRST(FOR edge IN edges[*].doc
-                        SORT {version_order.format(doc="edge")}
-                        RETURN edge
-                    )
-                    RETURN KEEP(doc, "_id", "id", "source_ref", "target_ref")
+                    COLLECT id = doc.id AGGREGATE selected = MAX([
+                        doc._is_latest, doc.modified || doc.created,
+                        doc._record_modified, doc._key, doc._id, doc.source_ref, doc.target_ref
+                    ])
+                    RETURN {{ "_id": selected[4], id, "source_ref": selected[5], "target_ref": selected[6] }}
                 )
-                LET endpoint_ids = UNION_DISTINCT(selected_edges[*].source_ref, selected_edges[*].target_ref)
+                LET endpoint_ids = MINUS(
+                    UNION_DISTINCT(selected_edges[*].source_ref, selected_edges[*].target_ref),
+                    APPEND(selected_edges[*].id, [@id])
+                )
                 LET endpoint_keys = (
                     FOR doc IN @@view
                     SEARCH doc.id IN endpoint_ids AND {latest}
                     {provenance}
                     {visible_to_filter}
-                    FILTER IS_STRING(doc.id) AND doc.id != @id AND doc.id NOT IN selected_edges[*].id
-                    COLLECT id = doc.id INTO endpoints
-                    LET endpoint = FIRST(FOR candidate IN endpoints[*].doc
-                        SORT {version_order.format(doc="candidate")}
-                        RETURN candidate
-                    )
-                    RETURN endpoint._id
+                    FILTER IS_STRING(doc.id)
+                    COLLECT id = doc.id AGGREGATE selected = MAX([
+                        doc._is_latest, doc.modified || doc.created,
+                        doc._record_modified, doc._key, doc._id
+                    ])
+                    RETURN selected[4]
                 )
                 LET bundle_ids = APPEND(selected_edges[*]._id, endpoint_keys)
                 FOR doc IN @@view
@@ -863,7 +876,13 @@ class ArangoDBHelper:
         query = query.replace(
             "// sort_stmt", f"{sort}, doc._id ASC" if sort else "SORT doc._id ASC"
         )
-        return self.execute_query(query, bind_vars=bind_vars)
+        budget = {}
+        if self.excluded_report_ids and self.historical_report_eligibility is not None:
+            budget = {
+                "max_runtime": self.PROVENANCE_QUERY_MAX_RUNTIME,
+                "memory_limit": self.PROVENANCE_QUERY_MEMORY_LIMIT,
+            }
+        return self.execute_query(query, bind_vars=bind_vars, **budget)
 
     def get_sros(self):
         bind_vars = {

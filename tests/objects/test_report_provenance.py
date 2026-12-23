@@ -5,7 +5,9 @@ import pytest
 from rest_framework.request import Request
 from rest_framework.test import APIRequestFactory
 
-from dogesec_commons.objects.helpers import ArangoDBHelper, HistoricalProvenanceUnavailable
+from dogesec_commons.objects.helpers import (
+    ArangoDBHelper, ArangoQueryMemoryExceeded, HistoricalProvenanceUnavailable,
+)
 
 
 def test_opt_in_graph_provenance_preserves_unrelated_copies():
@@ -56,7 +58,7 @@ def test_opt_in_graph_provenance_preserves_unrelated_copies():
             "_key": "exclusive", "type": "indicator", "id": private_id,
             "_is_latest": True, "_stixify_report_id": withdrawn,
         })
-        insert_pair(edges, "relationship", source_ref=anchor["id"], target_ref=target["id"],
+        public_edge, _ = insert_pair(edges, "relationship", source_ref=anchor["id"], target_ref=target["id"],
                     _from=f'{vertex_name}/{anchor["_key"]}', _to=f'{vertex_name}/{withdrawn_target["_key"]}')
         independent_only_connected_by_private_edge = f"indicator--{uuid4()}"
         vertices.insert({
@@ -162,6 +164,34 @@ def test_opt_in_graph_provenance_preserves_unrelated_copies():
             page_objects.extend(response["objects"])
         assert len({doc["id"] for doc in page_objects}) == 4
         assert [doc["name"] for doc in page_objects if doc["id"] == target["id"]] == ["old"]
+        vertices.insert({**target, "_key": "zz-public-target-tie", "name": "target tie winner"})
+        edges.insert({**public_edge, "_key": "zz-public-edge-tie", "name": "edge tie winner"})
+        list(db.aql.execute(f"FOR doc IN {tag} SEARCH true OPTIONS {{waitForSync: true}} LIMIT 1 RETURN 1"))
+        request = Request(factory.get("/", {"visible_to": reader_id}))
+        visible_scope = ArangoDBHelper(
+            tag, request, excluded_report_ids=[withdrawn], historical_report_eligibility=authorize,
+        )
+        latest_bundle = {
+            doc["id"]: doc for doc in visible_scope.get_object_bundle(anchor["id"]).data["objects"]
+        }
+        assert latest_bundle[target["id"]]["name"] == "target tie winner"
+        assert latest_bundle[public_edge["id"]]["name"] == "edge tie winner"
+
+        # Ordinary latest neighbors must not consume the historical-candidate budget.
+        edges.insert_many([
+            {
+                "_key": f"live-edge-{i}", "type": "relationship", "id": f"relationship--{uuid4()}",
+                "_is_latest": True, "_stixify_report_id": unrelated,
+                "source_ref": anchor["id"], "target_ref": target["id"],
+                "_from": f'{vertex_name}/{anchor["_key"]}', "_to": f'{vertex_name}/{target["_key"]}',
+            }
+            for i in range(300)
+        ])
+        list(db.aql.execute(f"FOR doc IN {tag} SEARCH true OPTIONS {{waitForSync: true}} LIMIT 1 RETURN 1"))
+        assert bounded.get_object_bundle(anchor["id"]).data["total_results_count"] == 304
+        with pytest.raises(ArangoQueryMemoryExceeded) as exceeded:
+            bounded.execute_query("FOR n IN 1..100000 SORT n DESC RETURN n", paginate=False, memory_limit=4096)
+        assert exceeded.value.status_code == 503
     finally:
         db.delete_view(tag)
         db.delete_collection(edge_name)

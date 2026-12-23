@@ -536,6 +536,11 @@ class ArangoDBHelper:
             "(doc.id IN excluded_latest_ids AND doc._stixify_report_id IN @eligible_report_ids)",
         )
 
+    def _list_version_order(self):
+        if self.excluded_report_ids:
+            return "d._is_latest DESC, (d.modified || d.created) DESC, d._record_modified DESC, d._key DESC"
+        return "d.modified OR d.created DESC, d._record_modified DESC"
+
     def get_scos(self, matcher={}):
         types = SCO_TYPES
         other_filters = []
@@ -598,7 +603,7 @@ class ArangoDBHelper:
             {other_filters or ""}
 
             COLLECT id = doc.id INTO docs
-            LET doc = FIRST(FOR d in docs[*].doc SORT d.modified OR d.created DESC, d._record_modified DESC RETURN d)
+            LET doc = FIRST(FOR d in docs[*].doc SORT {self._list_version_order()} RETURN d)
             {self.get_sort_stmt(SCO_SORT_FIELDS)}
             
             LIMIT @offset, @count
@@ -624,7 +629,7 @@ class ArangoDBHelper:
 
 
             COLLECT id = doc.id INTO docs
-            LET doc = FIRST(FOR d in docs[*].doc SORT d.modified OR d.created DESC, d._record_modified DESC RETURN d)
+            LET doc = FIRST(FOR d in docs[*].doc SORT {self._list_version_order()} RETURN d)
             {self.get_sort_stmt(SMO_SORT_FIELDS)}
 
             LIMIT @offset, @count
@@ -718,7 +723,7 @@ class ArangoDBHelper:
 
             
             COLLECT id = doc.id INTO docs
-            LET doc = FIRST(FOR d in docs[*].doc SORT d.modified OR d.created DESC, d._record_modified DESC RETURN d)
+            LET doc = FIRST(FOR d in docs[*].doc SORT {self._list_version_order()} RETURN d)
             {self.get_sort_stmt(SDO_SORT_FIELDS)}
 
             LIMIT @offset, @count
@@ -939,7 +944,7 @@ class ArangoDBHelper:
             {provenance}
 
             COLLECT id = doc.id INTO docs
-            LET doc = FIRST(FOR d in docs[*].doc SORT d.modified OR d.created DESC, d._record_modified DESC RETURN d)
+            LET doc = FIRST(FOR d in docs[*].doc SORT {self._list_version_order()} RETURN d)
             {self.get_sort_stmt(SRO_SORT_FIELDS)}
 
             LIMIT @offset, @count

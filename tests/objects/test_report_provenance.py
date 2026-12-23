@@ -47,8 +47,9 @@ def test_opt_in_graph_provenance_preserves_unrelated_copies():
         return docs
 
     try:
-        for kind in ("ipv4-addr", "indicator", "marking-definition"):
-            insert_pair(vertices, kind)
+        list_objects = {}
+        for reader, kind in (("get_scos", "ipv4-addr"), ("get_sdos", "indicator"), ("get_smos", "marking-definition")):
+            list_objects[reader] = (vertices, insert_pair(vertices, kind)[0])
         anchor, _ = insert_pair(vertices, "domain-name")
         target, withdrawn_target = insert_pair(vertices, "url")
         target["_stixify_report_id"] = target_public
@@ -176,6 +177,26 @@ def test_opt_in_graph_provenance_preserves_unrelated_copies():
         }
         assert latest_bundle[target["id"]]["name"] == "target tie winner"
         assert latest_bundle[public_edge["id"]]["name"] == "edge tie winner"
+
+        list_objects["get_sros"] = (edges, public_edge)
+        for collection, historical in list_objects.values():
+            kind = historical["type"]
+            collection.insert({
+                **historical, "_key": f"{kind}-historical-later-date",
+                "name": "historical with later timestamp", "modified": "2026-12-01T00:00:00Z",
+            })
+            for suffix in ("a", "z"):
+                collection.insert({
+                    **historical, "_key": f"{kind}-allowed-latest-{suffix}",
+                    "name": f"allowed latest {suffix}", "_is_latest": True,
+                    "modified": "2026-06-01T00:00:00Z", "_record_modified": "2026-06-01T00:00:00Z",
+                })
+        list(db.aql.execute(f"FOR doc IN {tag} SEARCH true OPTIONS {{waitForSync: true}} LIMIT 1 RETURN 1"))
+        for reader, (_, historical) in list_objects.items():
+            direct = scoped.get_objects_by_id(historical["id"]).data
+            assert direct["name"] == "allowed latest z", reader
+            listed = {doc["id"]: doc for doc in getattr(scoped, reader)().data["objects"]}
+            assert listed[historical["id"]]["name"] == direct["name"], reader
 
         # Ordinary latest neighbors must not consume the historical-candidate budget.
         edges.insert_many([

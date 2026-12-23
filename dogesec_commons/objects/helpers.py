@@ -235,10 +235,22 @@ class ArangoQueryTimedOut(APIException):
     wait = 5
 
 
+class ArangoQueryMemoryExceeded(ArangoQueryTimedOut):
+    default_detail = "The graph query exceeded its memory budget."
+    default_code = "arango_query_memory_limit"
+
+
+class HistoricalProvenanceUnavailable(ArangoQueryTimedOut):
+    default_detail = "The graph historical provenance query exceeded its budget."
+    default_code = "historical_provenance_unavailable"
+
+
 class ArangoDBHelper:
     max_page_size = conf.MAXIMUM_PAGE_SIZE
     page_size = conf.DEFAULT_PAGE_SIZE
     SRO_OBJECTS_ONLY_LATEST = getattr(settings, "SRO_OBJECTS_ONLY_LATEST", True)
+    PROVENANCE_QUERY_MAX_RUNTIME = 1
+    PROVENANCE_QUERY_MEMORY_LIMIT = 16 * 1024 * 1024
     STIX_OBJECT_SCHEMA = {
         "type": "object",
         "properties": {
@@ -360,7 +372,13 @@ class ArangoDBHelper:
     client = ArangoClient(hosts=settings.ARANGODB_HOST_URL)
     DB_NAME = conf.DB_NAME
 
-    def __init__(self, collection, request, result_key="objects") -> None:
+    def __init__(
+        self, collection, request, result_key="objects", *, excluded_report_ids=(), eligible_report_ids=(),
+        historical_report_eligibility=None,
+    ) -> None:
+        self.excluded_report_ids = tuple(excluded_report_ids)
+        self.eligible_report_ids = tuple(eligible_report_ids)
+        self.historical_report_eligibility = historical_report_eligibility
         self.collection = collection
         self.db = self.client.db(
             self.DB_NAME,
@@ -372,18 +390,24 @@ class ArangoDBHelper:
         self.query = request.query_params.dict() if request else dict()
         self.page, self.count = self.get_page_params(self.query)
 
-    def execute_query(self, query, bind_vars=None, paginate=True, *, max_runtime=None):
+    def execute_query(self, query, bind_vars=None, paginate=True, *, max_runtime=None, memory_limit=None):
         bind_vars = {} if bind_vars is None else bind_vars
         if paginate:
             bind_vars["offset"], bind_vars["count"] = self.get_offset_and_count(
                 self.count, self.page
             )
-        options = {} if max_runtime is None else {"max_runtime": max_runtime}
+        options = {}
+        if max_runtime is not None:
+            options["max_runtime"] = max_runtime
+        if memory_limit is not None:
+            options["memory_limit"] = memory_limit
         try:
             cursor = self.db.aql.execute(
                 query, bind_vars=bind_vars, count=True, full_count=True, **options
             )
         except Exception as error:
+            if memory_limit is not None and isinstance(error, AQLQueryExecuteError) and error.error_code == 32:
+                raise ArangoQueryMemoryExceeded() from None
             if (
                 max_runtime is not None
                 and isinstance(error, AQLQueryExecuteError)
@@ -408,6 +432,114 @@ class ArangoDBHelper:
             raise ValidationError(dict(error=f"unable to serve page `{page}`;"))
         offset = (page - 1) * count
         return offset, count
+
+    def discover_historical_report_ids(
+        self, *, object_id=None, object_types=(), bundle=False, limit=256,
+    ):
+        """Return the complete bounded set of historical report candidates, or None."""
+        if not self.excluded_report_ids:
+            return []
+        if not 1 <= limit <= 256:
+            raise ValueError("Historical provenance limit must be from 1 to 256")
+        bind_vars = {
+            "@view": self.collection,
+            "excluded": self.excluded_report_ids,
+            "ceiling": limit + 1,
+        }
+        kind_filter = ""
+        bundle_scope = ""
+        if bundle:
+            if object_id is None:
+                raise ValueError("Bundle provenance requires an anchor object ID")
+            bind_vars["object_id"] = object_id
+            bundle_scope = """
+                LET adjacent = (
+                    FOR edge IN @@view
+                    SEARCH edge.source_ref == @object_id OR edge.target_ref == @object_id
+                    FILTER edge._stixify_report_id NOT IN @excluded
+                    RETURN [edge.id, edge.source_ref, edge.target_ref]
+                )
+                LET bundle_ids = UNION_DISTINCT([@object_id], FLATTEN(adjacent))
+            """
+            kind_filter = "AND current.id IN bundle_ids"
+        elif object_id is not None:
+            kind_filter = "AND current.id == @object_id"
+            bind_vars["object_id"] = object_id
+        elif object_types:
+            kind_filter = "AND current.type IN @object_types"
+            bind_vars["object_types"] = list(object_types)
+        try:
+            result = self.execute_query(
+                f"""
+                {bundle_scope}
+                LET affected = (
+                    FOR current IN @@view
+                    SEARCH current._stixify_report_id IN @excluded AND current._is_latest == TRUE {kind_filter}
+                    COLLECT id = current.id
+                    LIMIT @ceiling
+                    RETURN id
+                )
+                LET complete_scope = LENGTH(affected) < @ceiling
+                LET candidates = complete_scope ? (
+                    FOR historical IN @@view
+                    SEARCH historical.id IN affected
+                    FILTER historical._is_latest != TRUE
+                    FILTER historical._stixify_report_id != null AND historical._stixify_report_id NOT IN @excluded
+                    COLLECT report = historical._stixify_report_id
+                    LIMIT @ceiling
+                    RETURN report
+                ) : []
+                RETURN NOT complete_scope OR LENGTH(candidates) >= @ceiling ? null : candidates
+                """,
+                bind_vars=bind_vars, paginate=False, max_runtime=self.PROVENANCE_QUERY_MAX_RUNTIME,
+                memory_limit=self.PROVENANCE_QUERY_MEMORY_LIMIT,
+            )
+        except ArangoQueryTimedOut:
+            return None
+        return result[0]
+
+    def _eligible_historical_provenance(self, *, object_id=None, object_types=(), bundle=False):
+        if self.historical_report_eligibility is None:
+            return self.eligible_report_ids
+        candidates = self.discover_historical_report_ids(
+            object_id=object_id, object_types=object_types, bundle=bundle,
+        )
+        if candidates is None:
+            raise HistoricalProvenanceUnavailable()
+        if not candidates:
+            return ()
+        admitted = set(self.historical_report_eligibility(candidates))
+        return tuple(report for report in candidates if report in admitted)
+
+    def _report_provenance_scope(self, bind_vars, collection="@collection", *, eligible_report_ids=None):
+        """Return query fragments for eligible report provenance and version fallback."""
+        if not self.excluded_report_ids:
+            return "", "doc._is_latest == TRUE", ""
+        bind_vars["excluded_report_ids"] = self.excluded_report_ids
+        restriction = "FILTER doc._stixify_report_id NOT IN @excluded_report_ids"
+        if eligible_report_ids is None:
+            eligible_report_ids = self.eligible_report_ids
+        if not eligible_report_ids:
+            return "", "doc._is_latest == TRUE", restriction
+        bind_vars["eligible_report_ids"] = eligible_report_ids
+        prelude = f"""
+            LET excluded_latest_ids = (
+                FOR prior IN @{collection}
+                SEARCH prior._stixify_report_id IN @excluded_report_ids AND prior._is_latest == TRUE
+                RETURN DISTINCT prior.id
+            )
+        """
+        return (
+            prelude,
+            "true",
+            f"{restriction} FILTER doc._is_latest == TRUE OR "
+            "(doc.id IN excluded_latest_ids AND doc._stixify_report_id IN @eligible_report_ids)",
+        )
+
+    def _list_version_order(self):
+        if self.excluded_report_ids:
+            return "d._is_latest DESC, (d.modified || d.created) DESC, d._record_modified DESC, d._key DESC"
+        return "d.modified OR d.created DESC, d._record_modified DESC"
 
     def get_scos(self, matcher={}):
         types = SCO_TYPES
@@ -462,12 +594,16 @@ class ArangoDBHelper:
         if other_filters:
             other_filters = "FILTER " + " AND ".join(other_filters)
 
+        eligible = self._eligible_historical_provenance(object_types=types)
+        prelude, latest, provenance = self._report_provenance_scope(bind_vars, eligible_report_ids=eligible)
         query = f"""
-            FOR doc in @@collection SEARCH doc.type IN @types AND doc._is_latest == TRUE
+            {prelude}
+            FOR doc in @@collection SEARCH doc.type IN @types AND {latest}
+            {provenance}
             {other_filters or ""}
 
             COLLECT id = doc.id INTO docs
-            LET doc = FIRST(FOR d in docs[*].doc SORT d.modified OR d.created DESC, d._record_modified DESC RETURN d)
+            LET doc = FIRST(FOR d in docs[*].doc SORT {self._list_version_order()} RETURN d)
             {self.get_sort_stmt(SCO_SORT_FIELDS)}
             
             LIMIT @offset, @count
@@ -483,15 +619,17 @@ class ArangoDBHelper:
             "@collection": self.collection,
             "types": list(types),
         }
-        other_filters = {}
+        eligible = self._eligible_historical_provenance(object_types=types)
+        prelude, latest, provenance = self._report_provenance_scope(bind_vars, eligible_report_ids=eligible)
         query = f"""
+            {prelude}
             FOR doc in @@collection
-            SEARCH doc.type IN @types AND doc._is_latest == TRUE
-            {other_filters or ""}
+            SEARCH doc.type IN @types AND {latest}
+            {provenance}
 
 
             COLLECT id = doc.id INTO docs
-            LET doc = FIRST(FOR d in docs[*].doc SORT d.modified OR d.created DESC, d._record_modified DESC RETURN d)
+            LET doc = FIRST(FOR d in docs[*].doc SORT {self._list_version_order()} RETURN d)
             {self.get_sort_stmt(SMO_SORT_FIELDS)}
 
             LIMIT @offset, @count
@@ -512,7 +650,9 @@ class ArangoDBHelper:
             "types": list(types),
         }
         other_filters = []
-        search_filters = ["doc._is_latest == TRUE"]
+        eligible = self._eligible_historical_provenance(object_types=types)
+        prelude, latest, provenance = self._report_provenance_scope(bind_vars, eligible_report_ids=eligible)
+        search_filters = [latest]
         if term := self.query.get("labels"):
             bind_vars["labels"] = term.lower()
             other_filters.append(
@@ -575,13 +715,15 @@ class ArangoDBHelper:
             other_filters = "FILTER " + " AND ".join(other_filters)
 
         query = f"""
+            {prelude}
             FOR doc in @@collection
             SEARCH doc.type IN @types AND {' AND '.join(search_filters)}
+            {provenance}
             {other_filters or ""}
 
             
             COLLECT id = doc.id INTO docs
-            LET doc = FIRST(FOR d in docs[*].doc SORT d.modified OR d.created DESC, d._record_modified DESC RETURN d)
+            LET doc = FIRST(FOR d in docs[*].doc SORT {self._list_version_order()} RETURN d)
             {self.get_sort_stmt(SDO_SORT_FIELDS)}
 
             LIMIT @offset, @count
@@ -602,14 +744,19 @@ class ArangoDBHelper:
                 visible_to=visible_to, marking_visible_to_all=TLP_VISIBLE_TO_ALL
             )
 
-        query = """
+        eligible = self._eligible_historical_provenance(object_id=id)
+        prelude, latest, provenance = self._report_provenance_scope(bind_vars, "@view", eligible_report_ids=eligible)
+        order = "SORT doc._is_latest DESC, (doc.modified || doc.created) DESC, doc._record_modified DESC, doc._key DESC" if provenance else ""
+        query = f"""
+            {prelude}
             FOR doc in @@view
-            SEARCH doc.id == @id AND doc._is_latest == TRUE
-            #visible_to_filter
+            SEARCH doc.id == @id AND {latest}
+            {visible_to_filter}
+            {provenance}
+            {order}
             LIMIT 1
             RETURN KEEP(doc, KEYS(doc, true))
         """
-        query = query.replace("#visible_to_filter", visible_to_filter)
         objs = self.execute_query(query, bind_vars=bind_vars, paginate=False)
         if not objs:
             raise NotFound(dict(error=f"No object with id `{id}`"))
@@ -659,6 +806,65 @@ class ArangoDBHelper:
             LIMIT @offset, @count
             RETURN KEEP(doc, KEYS(doc, TRUE))
         """
+        if self.excluded_report_ids:
+            eligible = self._eligible_historical_provenance(object_id=stix_id, bundle=True)
+            prelude, latest, provenance = self._report_provenance_scope(bind_vars, "@view", eligible_report_ids=eligible)
+            edge_filters = " AND " + " AND ".join(rel_search_filters) if rel_search_filters else ""
+            version_order = (
+                "{doc}._is_latest DESC, ({doc}.modified || {doc}.created) DESC, "
+                "{doc}._record_modified DESC, {doc}._key DESC"
+            )
+            # MAX compares the version tuple lexicographically. The unique key
+            # breaks ties before any trailing fields carried into the result.
+            query = f"""
+                {prelude}
+                LET anchor = FIRST(
+                    FOR doc IN @@view
+                    SEARCH doc.id == @id AND {latest}
+                    {provenance}
+                    {visible_to_filter}
+                    SORT {version_order.format(doc="doc")}
+                    LIMIT 1
+                    RETURN doc._id
+                )
+                LET selected_edges = (
+                    FOR doc IN @@view
+                    SEARCH (doc.source_ref == @id OR doc.target_ref == @id) AND {latest}{edge_filters}
+                    {provenance}
+                    {visible_to_filter}
+                    COLLECT id = doc.id AGGREGATE selected = MAX([
+                        doc._is_latest, doc.modified || doc.created,
+                        doc._record_modified, doc._key, doc._id, doc.source_ref, doc.target_ref
+                    ])
+                    RETURN {{ "_id": selected[4], id, "source_ref": selected[5], "target_ref": selected[6] }}
+                )
+                LET endpoint_ids = MINUS(
+                    UNION_DISTINCT(selected_edges[*].source_ref, selected_edges[*].target_ref),
+                    APPEND(selected_edges[*].id, [@id])
+                )
+                LET endpoint_keys = (
+                    FOR doc IN @@view
+                    SEARCH doc.id IN endpoint_ids AND {latest}
+                    {provenance}
+                    {visible_to_filter}
+                    FILTER IS_STRING(doc.id)
+                    COLLECT id = doc.id AGGREGATE selected = MAX([
+                        doc._is_latest, doc.modified || doc.created,
+                        doc._record_modified, doc._key, doc._id
+                    ])
+                    RETURN selected[4]
+                )
+                LET bundle_ids = APPEND(selected_edges[*]._id, endpoint_keys)
+                FOR doc IN @@view
+                SEARCH doc._id IN bundle_ids OR doc._id == anchor
+                FILTER anchor != null AND doc._stixify_report_id NOT IN @excluded_report_ids
+                // extra_search
+                // visible_to_filter
+                LET sort_doc = KEEP(doc, 'modified', 'created')
+                // sort_stmt
+                LIMIT @offset, @count
+                RETURN KEEP(doc, KEYS(doc, TRUE))
+            """
         if rel_search_filters:
             query = query.replace(
                 "/* rel_search_extras */", " AND " + " AND ".join(rel_search_filters)
@@ -675,14 +881,22 @@ class ArangoDBHelper:
         query = query.replace(
             "// sort_stmt", f"{sort}, doc._id ASC" if sort else "SORT doc._id ASC"
         )
-        return self.execute_query(query, bind_vars=bind_vars)
+        budget = {}
+        if self.excluded_report_ids and self.historical_report_eligibility is not None:
+            budget = {
+                "max_runtime": self.PROVENANCE_QUERY_MAX_RUNTIME,
+                "memory_limit": self.PROVENANCE_QUERY_MEMORY_LIMIT,
+            }
+        return self.execute_query(query, bind_vars=bind_vars, **budget)
 
     def get_sros(self):
         bind_vars = {
             "@collection": self.collection,
         }
 
-        search_filters = ["doc._is_latest == TRUE"]
+        eligible = self._eligible_historical_provenance(object_types=("relationship",))
+        prelude, latest, provenance = self._report_provenance_scope(bind_vars, eligible_report_ids=eligible)
+        search_filters = [latest]
 
         if terms := self.query_as_array("source_ref_type"):
             bind_vars["source_ref_type"] = terms
@@ -714,6 +928,9 @@ class ArangoDBHelper:
                 "(doc._is_latest == TRUE OR doc._target_type IN @sco_types OR doc._source_type IN @sco_types)"
             )
             bind_vars["sco_types"] = list(SCO_TYPES)
+            if self.excluded_report_ids:
+                search_filters[0] = latest
+                bind_vars.pop("sco_types")
 
         if q := self.query.get("visible_to"):
             bind_vars["visible_to"] = q
@@ -721,11 +938,13 @@ class ArangoDBHelper:
             search_filters.append(VISIBLE_TO_SEARCH_FILTER)
 
         query = f"""
+            {prelude}
             FOR doc in @@collection
             SEARCH doc.type == 'relationship' AND { ' AND '.join(search_filters) }
+            {provenance}
 
             COLLECT id = doc.id INTO docs
-            LET doc = FIRST(FOR d in docs[*].doc SORT d.modified OR d.created DESC, d._record_modified DESC RETURN d)
+            LET doc = FIRST(FOR d in docs[*].doc SORT {self._list_version_order()} RETURN d)
             {self.get_sort_stmt(SRO_SORT_FIELDS)}
 
             LIMIT @offset, @count
